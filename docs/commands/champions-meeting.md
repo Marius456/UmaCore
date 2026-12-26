@@ -31,16 +31,16 @@ Give the bot **View Channel**, **Send Messages** and **Read Message History** in
 
 Run `/cm create name:CM23 channel:#test`. Registration closes automatically 24 hours after creation. The announcement includes the standard rules and a deadline shown in each participant's local time. Anyone can use `/cm rules` even between tournaments. The announcement and live standings appear after a background update.
 
-Open `/cm manage` for routine actions. The following shortcuts also open the relevant workflows.
+Open `/cm manage` for all organizer actions after creation. The dashboard shows controls for the current stage. Choose **Refresh** to load recent registrations, submissions and proposed groups.
 
-| Command | Actions |
+| Dashboard control | Actions |
 | --- | --- |
-| `/cm registration` | Add a member, edit a name, remove an unassigned entrant, seed or close registration |
-| `/cm matchmaking` | Generate or review a draft and swap trainers |
-| `/cm results` | Review submissions, correct scores and assist groups |
-| `/cm advance` | Check readiness, review the draft and publish or complete |
-| `/cm tiebreaker` | Review tied trainers and arrange heats |
-| `/cm cancel` | Give a reason and confirm cancellation |
+| **Participants** | Add a member, edit a name, remove an unassigned entrant, seed or close registration |
+| **Prepare draw** or **Regenerate** | Review proposed groups and swap trainers before publication |
+| **Groups & results** | Review submissions, correct scores and assist groups |
+| **Publish** or **Complete** | Confirm the next stage or the championship result |
+| **Arrange heat** | Select eligible trainers when more than three are tied |
+| **Cancel CM** | Give a reason and confirm cancellation |
 
 Round 1 spreads returning trainers by their most recent completed CM placement and qualification score. Newcomers are unranked. Seed 1 has highest priority. Enter 0 to clear a manual seed. **Next deadline** applies to the next published batch. Review the draft, swap participants if needed and confirm **Publish**. Nothing advances solely because a deadline passes.
 

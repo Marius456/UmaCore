@@ -250,18 +250,6 @@ class ChampionsMeeting(commands.Cog):
                     )(i)
                 return await self.group_panel(i, e, k, op, evidence)
             require(administrator(i), "Administrator permission required.")
-            if op == "registration":
-                return await self.roster(i, e)
-            if op == "results":
-                return await self.reviews(i, e)
-            if op == "cancel":
-                return await send(
-                    i,
-                    "Cancellation preserves tournament records.",
-                    Panel().button("Cancel tournament", self.exceptional(e, "cancel"), danger=True),
-                )
-            if op == "matchmaking" and not e.draft and not e.tie:
-                return await self.mutate(i, e, "draw")
             await self.dashboard(i, e)
         except Invalid as exc:
             await send(i, str(exc))
@@ -321,7 +309,8 @@ class ChampionsMeeting(commands.Cog):
         v = Panel()
         v.button("Participants", partial(self.roster, e=e))
         v.button("Groups & results", partial(self.reviews, e=e))
-        v.button("Standings", partial(show, lines=board(e)))
+        v.button("Standings", partial(self.open, op="standings"))
+        v.button("Refresh", partial(self.open, op="manage"))
         v.button(
             "Next deadline", self.form(e, "deadline", "Next round deadline", "2027-01-21T19:00Z")
         )
@@ -562,36 +551,6 @@ class ChampionsMeeting(commands.Cog):
     @app_commands.checks.has_permissions(administrator=True)
     async def manage(self, interaction: discord.Interaction):
         await self.open(interaction, "manage")
-
-    @cm.command(name="registration", description="Manage registration and seeds")
-    @app_commands.checks.has_permissions(administrator=True)
-    async def registration(self, interaction: discord.Interaction):
-        await self.open(interaction, "registration")
-
-    @cm.command(name="matchmaking", description="Review proposed groups")
-    @app_commands.checks.has_permissions(administrator=True)
-    async def matchmaking(self, interaction: discord.Interaction):
-        await self.open(interaction, "matchmaking")
-
-    @cm.command(name="results", description="Review or correct group results")
-    @app_commands.checks.has_permissions(administrator=True)
-    async def results(self, interaction: discord.Interaction):
-        await self.open(interaction, "results")
-
-    @cm.command(name="advance", description="Check readiness and confirm progression")
-    @app_commands.checks.has_permissions(administrator=True)
-    async def advance(self, interaction: discord.Interaction):
-        await self.open(interaction, "advance")
-
-    @cm.command(name="tiebreaker", description="Manage tiebreaker heats")
-    @app_commands.checks.has_permissions(administrator=True)
-    async def tiebreaker(self, interaction: discord.Interaction):
-        await self.open(interaction, "tiebreaker")
-
-    @cm.command(name="cancel", description="Cancel this tournament")
-    @app_commands.checks.has_permissions(administrator=True)
-    async def cancel(self, interaction: discord.Interaction):
-        await self.open(interaction, "cancel")
 
     @cm.command(name="join", description="Register for the CM")
     async def join(self, interaction: discord.Interaction):

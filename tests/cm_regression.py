@@ -201,6 +201,37 @@ class Rules(unittest.TestCase):
 
 
 class DiscordTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admin_commands_and_dashboard(self):
+        cog = ChampionsMeeting(MagicMock())
+        self.assertEqual({cmd.name for cmd in cog.cm.commands if cmd.checks}, {"create", "manage"})
+        self.assertEqual(len(cog.cm.commands), 13)
+        e = event(6)
+        i = SimpleNamespace(
+            guild_id=e.guild,
+            permissions=SimpleNamespace(administrator=True),
+            response=SimpleNamespace(is_done=lambda: False, send_message=AsyncMock()),
+        )
+
+        async def controls():
+            await cog.dashboard(i, e)
+            view = i.response.send_message.call_args.kwargs["view"]
+            return {getattr(item, "label", None) or item.placeholder for item in view.children}
+
+        self.assertTrue(
+            {"Participants", "Groups & results", "Refresh", "Prepare draw", "Cancel CM"}
+            <= await controls()
+        )
+        admin(e, "close")
+        e.prepare()
+        self.assertTrue({"Publish", "Swap two trainers", "Regenerate"} <= await controls())
+        for _ in range(3):
+            draw(e)
+            finish(e, "4 4 4")
+        self.assertIn("Arrange heat • select two or three trainers", await controls())
+        i.permissions.administrator = False
+        await cog.dashboard(i, e)
+        self.assertNotIn("view", i.response.send_message.call_args.kwargs)
+
     async def test_creation_defaults_and_player_rules(self):
         cog = ChampionsMeeting(MagicMock())
         self.assertEqual([p.name for p in cog.create.parameters], ["name", "channel"])
