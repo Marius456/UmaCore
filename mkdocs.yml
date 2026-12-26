@@ -41,6 +41,7 @@ nav:
   - Horse Photo Trivia: horse-trivia.md
   - Commands:
       - Overview: commands/README.md
+      - Champions Meeting: commands/champions-meeting.md
       - Club Management: commands/club-management.md
       - Quota Management: commands/quota-management.md
       - Channel Settings: commands/channel-settings.md

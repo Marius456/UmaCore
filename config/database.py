@@ -3,6 +3,7 @@ PostgreSQL database connection management
 """
 import json
 import asyncpg
+from .cm_schema import CM_SCHEMA
 from contextlib import asynccontextmanager
 from typing import Optional, List, Any
 import logging
@@ -530,7 +531,7 @@ class Database:
         
         try:
             async with self.pool.acquire() as conn:
-                await conn.execute(schema_sql)
+                await conn.execute(schema_sql + CM_SCHEMA)
             logger.info("Database schema initialized successfully with multi-club support and monthly info tracking")
         except Exception as e:
             logger.error(f"Failed to initialize schema: {e}")

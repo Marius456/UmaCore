@@ -1,0 +1,404 @@
+"""State transitions. Apply to a private snapshot inside the repository transaction."""
+
+from collections import Counter
+from dataclasses import dataclass, field
+from itertools import combinations
+from time import time
+from uuid import uuid4
+
+from .matching import seeded, swiss
+from .scoring import ranked, require, score
+
+QUAL = ("Q1", "Q2", "Q3")
+END = ("Completed", "Cancelled")
+ADMIN = {
+    "add",
+    "remove",
+    "rename",
+    "seed",
+    "close",
+    "open",
+    "draw",
+    "swap",
+    "publish",
+    "approve",
+    "reject",
+    "correct",
+    "cancel",
+    "complete",
+    "override",
+    "reopen",
+    "deadline",
+    "replace",
+}
+
+
+@dataclass
+class Event:
+    guild: int
+    channel: int
+    name: str
+    rules: str
+    settings: str
+    deadline: int
+    organizer: str
+    id: str = field(default_factory=lambda: str(uuid4()))
+    rev: int = 0
+    stage: str = "Registration"
+    opened: bool = True
+    players: dict = field(default_factory=dict)
+    groups: dict = field(default_factory=dict)
+    draft: dict = field(default_factory=dict)
+    history: dict = field(default_factory=dict)
+    tie: dict = field(default_factory=dict)
+    decisions: dict = field(default_factory=dict)
+    conflict: bool = False
+    next_deadline: int = 0
+    champion: str = ""
+
+    @property
+    def active(self):
+        return {u: p for u, p in self.players.items() if p["active"]}
+
+    def valid(self, stage=None):
+        return {
+            k: g
+            for k, g in self.groups.items()
+            if not g.get("void") and (stage is None or g["stage"] == stage)
+        }
+
+    def waiting(self):
+        assigned = {u for g in self.valid("Q1").values() for u in g["users"]}
+        return {u: p for u, p in self.active.items() if u not in assigned}
+
+    def current(self):
+        return self.valid(self.stage)
+
+    def done(self):
+        return bool(self.current()) and all(
+            g["approved"] and not g["pending"] for g in self.current().values()
+        )
+
+    def ready(self):
+        return (
+            self.done()
+            and not self.opened
+            and not self.waiting()
+            and not self.conflict
+            and not any(g["pending"] for g in self.valid().values())
+        )
+
+    def opponents(self):
+        return Counter(
+            pair
+            for g in self.valid().values()
+            if g["stage"] in QUAL
+            for pair in combinations(sorted(g["users"]), 2)
+        )
+
+    def table(self, final=False):
+        rows = {} if final else {u: [None] * 3 for u in self.active}
+        totals = {} if final else dict.fromkeys(rows, 0)
+        for g in self.valid().values():
+            s, result = g["stage"], g["approved"]
+            if final and s == "Final":
+                for u in g["users"]:
+                    rows[u] = [None] * 5
+                    totals[u] = 0
+                    if result:
+                        totals[u] = result["points"][u]
+                        if result["orders"]:
+                            rows[u] = [(3, 1, 0)[order.index(u)] for order in result["orders"]]
+            elif not final and s in QUAL and result:
+                for u, n in result["points"].items():
+                    if u in rows:
+                        rows[u][QUAL.index(s)] = n
+                        totals[u] += n
+        return rows, totals
+
+    def guarantees(self):
+        if self.opened or self.waiting():
+            return {}
+        rows, points = self.table()
+        high = {u: points[u] + 9 * r.count(None) for u, r in rows.items()}
+        labels = {}
+        for u in rows:
+            if sum(high[v] >= points[u] for v in rows if u != v) < 3:
+                labels[u] = "Finalist"
+            elif sum(points[v] > high[u] for v in rows if u != v) >= 3:
+                labels[u] = "Out"
+        if self.valid("Final") and not self.conflict:
+            labels = {u: "Finalist" if u in self.table(True)[0] else "Out" for u in rows}
+        return labels
+
+    def cutoff(self, final):
+        _, totals = self.table(final)
+        seats = 1 if final else 3
+        ordered = [u for _, u in ranked(totals)]
+        limit = totals[ordered[seats - 1]]
+        tied = [u for u in ordered if totals[u] == limit]
+        locked = [u for u in ordered if totals[u] > limit]
+        return locked, tied, seats - len(locked)
+
+    def selected(self, final):
+        locked, tied, seats = self.cutoff(final)
+        if len(tied) == seats:
+            return locked + tied
+        decision = self.decisions.get("F" if final else "Q", {})
+        if decision.get("tied") == tied and decision.get("seats") == seats:
+            return locked + decision["winners"]
+        return []
+
+    def reconcile(self):
+        """Detect cutoffs after approval. Draft generation runs separately."""
+        if self.stage in END:
+            return
+        if self.stage == "Awaiting tiebreaker":
+            # A correction before the next heat may remove or change the tie.
+            origin = self.tie["origin"]
+            _, tied, seats = self.cutoff(origin == "Final")
+            if tied == self.tie["tied"] and seats == self.tie["seats"]:
+                return
+            self.stage, self.tie, self.draft = origin, {}, {}
+        if self.valid("Final") and all(g["approved"] for g in self.valid("Q3").values()):
+            self.conflict = set(self.selected(False)) != set(self.table(True)[0])
+        if not self.ready():
+            return
+        if self.stage.startswith("TB"):
+            order = next(iter(self.current().values()))["approved"]["orders"][0]
+            remaining = self.tie["remaining"]
+            if len(remaining) > 3:
+                remaining.remove(order[-1])
+                self.stage = "Awaiting tiebreaker"
+                return
+            self.decisions[self.tie["key"]] = dict(self.tie, winners=order[: self.tie["seats"]])
+            self.stage = self.tie["origin"]
+            self.tie = {}
+        if self.stage in ("Q3", "Final"):
+            final = self.stage == "Final"
+            if not self.selected(final):
+                _, tied, seats = self.cutoff(final)
+                self.tie = dict(
+                    key="F" if final else "Q",
+                    tied=tied,
+                    remaining=tied[:],
+                    seats=seats,
+                    origin=self.stage,
+                )
+                self.stage = "Awaiting tiebreaker"
+
+    def prepare(self, heat=None):
+        require(not self.conflict, "Resolve changed finalists first.")
+        if self.stage == "Awaiting tiebreaker":
+            require(
+                not any(g["pending"] for g in self.valid().values()), "Review corrections first."
+            )
+            pool = self.tie["remaining"]
+            if len(pool) <= 3:
+                heat = pool
+            require(
+                heat
+                and len(heat) in (2, 3)
+                and len(set(heat)) == len(heat)
+                and set(heat) <= set(pool),
+                "Choose two or three eligible heat members.",
+            )
+            stage = "TB" + str(1 + sum(g["stage"].startswith("TB") for g in self.groups.values()))
+            groups, mode = [heat], "tiebreaker"
+        elif self.stage == "Registration" or (self.stage == "Q1" and self.waiting()):
+            stage, groups, mode = "Q1", seeded(self.waiting(), self.history), "seeded"
+        else:
+            require(self.ready(), "Close registration, resolve leftovers and approve all results.")
+            if self.stage in ("Q1", "Q2"):
+                stage = QUAL[QUAL.index(self.stage) + 1]
+                groups, mode = swiss(self.table()[1], self.opponents())
+            else:
+                require(self.stage == "Q3" and self.selected(False), "No further draw required.")
+                stage, groups, mode = "Final", [self.selected(False)], "finalists"
+        self.draft = dict(stage=stage, groups=groups, mode=mode)
+
+    def publish(self):
+        require(self.draft and not self.conflict, "Generate a valid draft first.")
+        stage, groups = self.draft["stage"], self.draft["groups"]
+        flat = [u for group in groups for u in group]
+        require(
+            len(set(flat)) == len(flat) and set(flat) <= set(self.active),
+            "Duplicate or inactive trainer.",
+        )
+        if not stage.startswith("TB"):
+            require(all(len(group) == 3 for group in groups), "Groups must have three trainers.")
+        if stage == "Q1":
+            require(
+                set(flat) <= set(self.waiting()) and len(self.waiting()) - len(flat) < 3,
+                "Roster changed. Regenerate.",
+            )
+        elif stage in QUAL:
+            require(self.ready() and set(flat) == set(self.active), "Incomplete draw.")
+        elif stage == "Final":
+            require(self.ready() and set(flat) == set(self.selected(False)), "Cutoff changed.")
+        else:
+            require(self.tie and set(flat) <= set(self.tie["remaining"]), "Tie changed.")
+        self.stage = stage
+        for users in groups:
+            key = str(len(self.groups) + 1)
+            self.groups[key] = dict(
+                stage=stage,
+                number=len(self.current()) + 1,
+                users=users,
+                n=5 if stage == "Final" else 3 if stage in QUAL else 1,
+                deadline=self.next_deadline,
+                rooms=[],
+                notified=False,
+                approved=None,
+                pending=None,
+                feedback="",
+            )
+        self.next_deadline = 0
+        self.draft = {}
+
+    def apply(self, action, actor, admin=False, **data):
+        require(self.stage not in END, "Tournament closed.")
+        require(action not in ADMIN or admin, "Administrator permission required.")
+        user = data.get("user", actor)
+        value = data.get("value", "").strip()
+        if action in ("join", "add", "leave", "remove", "seed", "rename", "replace"):
+            require(admin or user == actor, "Only manage your own registration.")
+            if action != "rename":
+                require(self.stage in ("Registration", "Q1"), "Registration period ended.")
+                self.draft = {}
+            if action in ("join", "leave"):
+                require(self.opened and time() < self.deadline, "Registration closed.")
+            if action in ("join", "add", "replace"):
+                require(user not in self.active, "Already registered.")
+                if action == "replace":
+                    old = data["old"]
+                    g = self.current().get(data["group"])
+                    require(
+                        g
+                        and old in g["users"]
+                        and not g["pending"]
+                        and not g["approved"]
+                        and value,
+                        "Replace only an unscored Q1 slot with a reason.",
+                    )
+                    g["users"][g["users"].index(old)] = user
+                    g.update(rooms=[], notified=False)
+                    self.players[old]["active"] = False
+                self.players[user] = dict(
+                    name=data["name"][:60], member=data.get("member"), active=True, seed=None
+                )
+            elif action == "rename":
+                require(user in self.active and 0 < len(value) <= 60, "Choose a trainer and name.")
+                self.players[user]["name"] = value
+            else:
+                require(user in self.waiting(), "Only unassigned trainers can leave or be seeded.")
+                if action == "seed":
+                    require(value.isdecimal() and len(value) <= 9, "Enter a seed or 0 to clear.")
+                    self.players[user]["seed"] = int(value) or None
+                else:
+                    self.players[user]["active"] = False
+        elif action in ("open", "close"):
+            require(self.stage in ("Registration", "Q1"), "Registration period ended.")
+            self.opened = action == "open"
+            if self.opened:
+                require(data["deadline"] > time(), "Use a future deadline.")
+                self.deadline = data["deadline"]
+                self.draft = {}
+        elif action == "deadline":
+            require(data["deadline"] > time(), "Use a future deadline.")
+            self.next_deadline = data["deadline"]
+        elif action == "draw":
+            self.prepare(data.get("heat"))
+        elif action == "swap":
+            groups = self.draft.get("groups", [])
+            a, b = data["pair"]
+            require(a != b and all(any(u in g for g in groups) for u in (a, b)), "Invalid swap.")
+            self.draft.update(
+                groups=[[b if u == a else a if u == b else u for u in g] for g in groups],
+                mode="manual",
+            )
+        elif action == "publish":
+            self.publish()
+        elif action == "complete":
+            require(
+                self.stage == "Final" and self.ready() and self.selected(True), "Final incomplete."
+            )
+            self.champion = self.selected(True)[0]
+            self.stage = "Completed"
+        elif action == "cancel":
+            require(value, "Give a cancellation reason.")
+            self.stage, self.opened, self.draft = "Cancelled", False, {}
+        elif action == "reopen":
+            require(value and self.conflict, "Provide a reason for resetting the affected final.")
+            for g in self.valid().values():
+                if g["stage"] not in QUAL:
+                    g["void"] = True
+            self.stage, self.conflict, self.decisions, self.tie = "Q3", False, {}, {}
+        else:
+            self.group_action(action, actor, admin, data, value)
+        if action in ("approve", "reject", "override", "close", "reopen"):
+            self.reconcile()
+
+    def group_action(self, action, actor, admin, data, value):
+        g = self.valid().get(data.get("group"))
+        require(g and (admin or actor in g["users"]), "This is not your group.")
+        if g["stage"] != self.stage:
+            require(
+                admin
+                and action in ("correct", "approve", "reject")
+                and g["approved"]
+                and (
+                    (g["stage"] in QUAL and not self.tie)
+                    or (self.stage == "Awaiting tiebreaker" and g["stage"] == self.tie["origin"])
+                ),
+                "Group closed.",
+            )
+        require(not self.conflict, "Finalists changed. Review required.")
+        if action in ("rooms", "append", "notify"):
+            require(not g["approved"], "Group finished.")
+            if action == "notify":
+                require(g["rooms"] and not g["notified"], "No new rooms to announce.")
+                g["notified"] = True
+            else:
+                ids = value.replace(",", " ").split()
+                rooms = (g["rooms"] if action == "append" else []) + ids
+                require(
+                    ids
+                    and len(set(rooms)) == len(rooms) <= g["n"]
+                    and rooms != g["rooms"]
+                    and all(r.isascii() and r.isalnum() and len(r) <= 32 for r in rooms),
+                    "Supply distinct room IDs within the race count.",
+                )
+                g.update(rooms=rooms, notified=False)
+        elif action in ("submit", "correct", "override"):
+            require(not g["pending"], "A submission is awaiting review.")
+            require(bool(g["approved"]) == (action == "correct"), "Check current result status.")
+            if action in ("correct", "override"):
+                require(data.get("reason", "").strip(), "A reason is required.")
+            result = score(g["users"], g["n"], value)
+            result.update(
+                id=str(uuid4()),
+                actor=actor,
+                raw=value,
+                evidence=data.get("evidence"),
+                reason=data.get("reason"),
+            )
+            g["pending"] = result
+            if action == "correct":
+                self.draft = {}
+            g["feedback"] = ""
+            if action != "override":
+                return
+            self.approve(g)
+        elif action == "approve":
+            self.approve(g)
+        elif action == "reject":
+            require(g["pending"] and value, "Give feedback for a pending result.")
+            g.update(pending=None, feedback=value[:300])
+        else:
+            require(False, "Unknown operation.")
+
+    def approve(self, g):
+        require(g["pending"], "No pending result.")
+        g.update(approved=g["pending"], pending=None)
+        self.draft = {}

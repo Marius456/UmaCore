@@ -25,7 +25,8 @@ class HelpCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(embed.description), 4096)
         self.assertEqual(
             [field.name for field in embed.fields],
-            ["Your account", "Clubs and progress", "Gacha and trivia", "Uma archive scores", "Information"],
+            ["Your account", "Clubs and progress", "Gacha and trivia", "Uma archive scores",
+             "Champions Meeting", "Information"],
         )
         for field in embed.fields:
             self.assertLessEqual(len(field.name), 256)
@@ -57,6 +58,8 @@ class HelpCommandTests(unittest.IsolatedAsyncioTestCase):
                 "gacha", "trivia play", "trivia leaderboard", "privacy",
                 "trivia horse", "trivia horse_leaderboard",
                 "uma leaderboard", "uma status",
+                "cm join", "cm leave", "cm status", "cm group", "cm rooms", "cm submit",
+                "cm standings", "cm history", "cm profile", "cm leaderboard",
             })
             registered = {cmd.qualified_name: cmd for cmd in bot.tree.walk_commands()}
             for name, arguments in actual.items():

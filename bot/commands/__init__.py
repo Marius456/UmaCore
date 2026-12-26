@@ -15,6 +15,7 @@ async def setup(bot):
     from .trivia import TriviaCommands
     from .help import HelpCommands
     from .uma_archive import UmaArchiveCommands
+    from .cm.cog import ChampionsMeeting
 
     await bot.add_cog(SettingsCommands(bot))
     await bot.add_cog(AdminCommands(bot))
@@ -27,3 +28,4 @@ async def setup(bot):
     await bot.add_cog(TriviaCommands(bot))
     await bot.add_cog(HelpCommands(bot))
     await bot.add_cog(UmaArchiveCommands(bot))
+    await bot.add_cog(ChampionsMeeting(bot))

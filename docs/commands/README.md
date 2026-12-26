@@ -4,6 +4,8 @@ All commands are Discord slash commands (`/`).
 
 ## Categories
 
+- [Champions Meeting](champions-meeting.md) — Organize club tournaments, share rooms and report results
+
 - [Club Management](club-management.md) — Add, edit, remove, and list clubs
 - [Quota Management](quota-management.md) — Set quotas, view history, force checks
 - [Channel Settings](channel-settings.md) — Configure report and alert channels

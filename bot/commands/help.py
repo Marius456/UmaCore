@@ -64,6 +64,16 @@ class HelpCommands(commands.Cog):
             inline=False,
         )
         embed.add_field(
+            name="Champions Meeting",
+            value=(
+                "`/cm join` and `/cm leave` — Manage registration.\n"
+                "`/cm status` and `/cm group` — Find your opponents.\n"
+                "`/cm rooms` and `/cm submit` — Share rooms and report finishes.\n"
+                "`/cm standings`, `/cm history`, `/cm profile` and `/cm leaderboard` — View scores."
+            ),
+            inline=False,
+        )
+        embed.add_field(
             name="Information",
             value="`/privacy` — View the privacy policy and terms of service.",
             inline=False,

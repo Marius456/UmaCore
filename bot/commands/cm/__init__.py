@@ -1,0 +1,1 @@
+"""Champions Meeting Discord adapters."""
