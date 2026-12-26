@@ -58,7 +58,7 @@ class HelpCommandTests(unittest.IsolatedAsyncioTestCase):
                 "gacha", "trivia play", "trivia leaderboard", "privacy",
                 "trivia horse", "trivia horse_leaderboard",
                 "uma leaderboard", "uma status",
-                "cm join", "cm leave", "cm status", "cm group", "cm rooms", "cm submit",
+                "cm rules", "cm join", "cm leave", "cm status", "cm group", "cm rooms", "cm submit",
                 "cm standings", "cm history", "cm profile", "cm leaderboard",
             })
             registered = {cmd.qualified_name: cmd for cmd in bot.tree.walk_commands()}

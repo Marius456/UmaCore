@@ -10,6 +10,19 @@ from .matching import seeded, swiss
 from .scoring import ranked, require, score
 
 QUAL = ("Q1", "Q2", "Q3")
+RULES = (
+    "**Champions Meeting rules**\n"
+    "• Three trainers per group. Bring three Umas each.\n"
+    "• Qualification has three rounds, with three races per round. Points carry over.\n"
+    "• Your best-finishing Uma determines your trainer placement in each race. "
+    "First earns 3 points, second earns 1 and third earns 0.\n"
+    "• The top three trainers advance to a five-race grand final. Everyone starts the final "
+    "at zero. The highest final score wins.\n"
+    "• Ties for a qualifying spot or the championship are settled by extra races "
+    "without adding points.\n"
+    "• Coordinate with your group and create rooms in game. Sharing room IDs is optional. "
+    "One group member submits the results for administrator approval."
+)
 END = ("Completed", "Cancelled")
 ADMIN = {
     "add",
@@ -38,10 +51,10 @@ class Event:
     guild: int
     channel: int
     name: str
-    rules: str
-    settings: str
-    deadline: int
     organizer: str
+    deadline: int = field(default_factory=lambda: int(time()) + 86400)
+    rules: str = RULES
+    settings: str = ""  # Preserve older tournament snapshots.
     id: str = field(default_factory=lambda: str(uuid4()))
     rev: int = 0
     stage: str = "Registration"

@@ -41,8 +41,8 @@ class Store:
             and e.name.strip()
             and len(e.name) <= 60
             and 0 < len(e.rules) <= 1000
-            and 0 < len(e.settings) <= 400,
-            "Check name, settings and deadline.",
+            and len(e.settings) <= 400,
+            "Check the tournament name (1–60 characters) and registration deadline.",
         )
         async with self.db.transaction() as c:
             await c.execute("SELECT pg_advisory_xact_lock($1::bigint)", e.guild)

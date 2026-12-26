@@ -29,7 +29,7 @@ Use `/cm standings` for current scores, `/cm history` to select a completed even
 
 Give the bot **View Channel**, **Send Messages** and **Read Message History** in a shared text channel. For public group threads, also grant **Create Public Threads**, **Send Messages in Threads** and **Manage Threads**. Ensure entrants can see the channel and participate in its threads. Groups can use the main channel if thread creation fails.
 
-Run `/cm create` with a name such as CM22, a text channel, registration deadline, rules and race settings. Use a date with time zone such as `2027-01-21T19:00Z`. Include course, distance, weather and room restrictions in settings. The announcement and live standings appear after a background update.
+Run `/cm create name:CM23 channel:#test`. Registration closes automatically 24 hours after creation. The announcement includes the standard rules and a deadline shown in each participant's local time. Anyone can use `/cm rules` even between tournaments. The announcement and live standings appear after a background update.
 
 Open `/cm manage` for routine actions. The following shortcuts also open the relevant workflows.
 

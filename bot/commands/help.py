@@ -66,6 +66,7 @@ class HelpCommands(commands.Cog):
         embed.add_field(
             name="Champions Meeting",
             value=(
+                "`/cm rules` — Read the format and scoring rules.\n"
                 "`/cm join` and `/cm leave` — Manage registration.\n"
                 "`/cm status` and `/cm group` — Find your opponents.\n"
                 "`/cm rooms` and `/cm submit` — Share rooms and report finishes.\n"

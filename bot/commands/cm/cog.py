@@ -9,7 +9,7 @@ from discord.ext import commands, tasks
 
 from models import UserLink, Member, Club
 from models.cm import Store
-from services.cm.event import Event, END
+from services.cm.event import Event, END, RULES
 from services.cm.scoring import Invalid, require, ranked
 from services.cm.history import statistics
 from .delivery import Delivery
@@ -224,7 +224,7 @@ class ChampionsMeeting(commands.Cog):
             if op == "standings":
                 return await show(i, board(e))
             if op == "rules":
-                return await send(i, e.rules + "\n" + e.settings)
+                return await send(i, e.rules)
             own = next((k for k, g in e.current().items() if actor in g["users"]), None)
             if op == "status":
                 lines = progress(e)
@@ -463,16 +463,17 @@ class ChampionsMeeting(commands.Cog):
             v.button("Next", partial(self.reviews, e=e, page=page + 25))
         await send(i, "Review submissions or intervene in a group.", v)
 
-    @cm.command(name="create", description="Open CM registration in a tournament channel")
+    @cm.command(name="rules", description="View Champions Meeting rules and scoring")
+    async def rules(self, interaction: discord.Interaction):
+        await send(interaction, RULES)
+
+    @cm.command(name="create", description="Open CM registration for 24 hours")
     @app_commands.checks.has_permissions(administrator=True)
     async def create(
         self,
         interaction: discord.Interaction,
         name: str,
         channel: discord.TextChannel,
-        deadline: str,
-        rules: str,
-        settings: str,
     ):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
@@ -486,9 +487,6 @@ class ChampionsMeeting(commands.Cog):
                 interaction.guild_id,
                 channel.id,
                 name,
-                rules,
-                settings,
-                timestamp(deadline),
                 str(interaction.user.id),
             )
             await self.store.create(e, administrator(interaction))

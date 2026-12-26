@@ -85,7 +85,7 @@ def registration(e):
         f"**{clean(e.name)} • Registration {'open' if e.opened else 'closed'}**",
         f"<t:{e.deadline}:F> (<t:{e.deadline}:R>)",
         e.rules,
-        e.settings,
+        *([e.settings] if e.settings else []),
         f"**Registered · {len(e.active)}**",
     ]
     waiting = e.waiting()
@@ -102,7 +102,7 @@ def coordination(e, k):
         f"**{clean(e.name)} • {label(g['stage'])} • Group {g['number']} (#{k})**",
         " · ".join(f"{i}. <@{u}>" for i, u in enumerate(g["users"], 1)),
         f"{g['n']} race(s) • {status(g)}",
-        e.settings,
+        *([e.settings] if e.settings else []),
         "Decide who creates the rooms in game. Sharing IDs here is optional.",
     ]
     if g["deadline"]:

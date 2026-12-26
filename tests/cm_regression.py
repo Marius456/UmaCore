@@ -1,27 +1,26 @@
 import asyncio
 import os
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from types import SimpleNamespace
 import discord
 from bot.commands.cm.cog import ChampionsMeeting
 from bot.commands.cm.delivery import Delivery
 from bot.commands.cm.render import pages, board, registration, draft_lines
 from bot.commands.cm.views import race_picker
-from time import time
 from uuid import uuid4
 
 from config.cm_schema import CM_SCHEMA
 from config.database import Database
 from models.cm import Store
-from services.cm.event import Event
+from services.cm.event import Event, RULES
 from services.cm.history import statistics
 from services.cm.matching import seeded, swiss
 from services.cm.scoring import Invalid, POSSIBLE, ranked, score
 
 
 def event(n=12):
-    e = Event(11, 22, "CM22", "Rules", "Tokyo", int(time()) + 3600, "99")
+    e = Event(11, 22, "CM22", "99")
     for i in range(1, n + 1):
         e.apply("join", str(i), name=f"Trainer {i}")
     return e
@@ -202,6 +201,24 @@ class Rules(unittest.TestCase):
 
 
 class DiscordTests(unittest.IsolatedAsyncioTestCase):
+    async def test_creation_defaults_and_player_rules(self):
+        cog = ChampionsMeeting(MagicMock())
+        self.assertEqual([p.name for p in cog.create.parameters], ["name", "channel"])
+        with patch("services.cm.event.time", return_value=1000):
+            e = event(0)
+        self.assertEqual(e.deadline, 87400)
+        self.assertIn(RULES, registration(e))
+        self.assertFalse(e.settings)
+        with patch("services.cm.event.time", return_value=e.deadline):
+            with self.assertRaises(Invalid):
+                e.apply("join", "1", name="Late")
+        i = SimpleNamespace(
+            response=SimpleNamespace(is_done=lambda: False, send_message=AsyncMock())
+        )
+        await cog.rules.callback(cog, i)
+        self.assertEqual(i.response.send_message.call_args.args, (RULES,))
+        self.assertTrue(i.response.send_message.call_args.kwargs["ephemeral"])
+
     async def test_persistent_and_private_controls(self):
         cog = ChampionsMeeting(MagicMock())
         await cog.cog_load()
