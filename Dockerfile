@@ -8,7 +8,10 @@ ENV RUNNING_IN_DOCKER=true
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-RUN python -m playwright install --with-deps chromium \
+# Playwright's Node driver needs libatomic before it can install browser dependencies.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && python -m playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 COPY . .
 CMD ["python", "main.py"]
