@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import datetime
 from functools import partial
@@ -14,9 +15,10 @@ from services.cm.scoring import Invalid, require, ranked
 from services.cm.history import statistics
 from .delivery import Delivery
 from .render import board, clean, coordination, draft_lines, progress, registration, status
-from .views import Form, Panel, send, show, race_picker
+from .views import Form, Panel, ScoreForm, send, show, race_picker
 
 log = logging.getLogger(__name__)
+MODAL_LOOKUP_SECONDS = 1.8
 
 
 def administrator(i):
@@ -199,25 +201,37 @@ class ChampionsMeeting(commands.Cog):
 
         return launch
 
+    async def context_for(self, i, source):
+        e = await self.store.active(i.guild_id)
+        group = None
+        if source:
+            key = await self.store.db.fetchval(
+                """SELECT kind FROM cm_messages
+                WHERE event=$1 AND channel=$2 AND message=$3""",
+                UUID(e.id),
+                i.channel_id,
+                i.message.id,
+            )
+            require(key and key.startswith(source + ":"), "This control has expired.")
+            if source == "group":
+                group = key.split(":")[1]
+                require(group in e.current(), "That round has ended.")
+        return e, group
+
     async def open(self, i, op, source=None, evidence=None):
         room_modal = source == "group" and op in ("rooms", "append")
-        if not room_modal:
+        if not room_modal and op != "submit":
             await i.response.defer(ephemeral=True, thinking=True)
         try:
-            e = await self.store.active(i.guild_id)
-            group = None
-            if source:
-                key = await self.store.db.fetchval(
-                    """SELECT kind FROM cm_messages
-                    WHERE event=$1 AND channel=$2 AND message=$3""",
-                    UUID(e.id),
-                    i.channel_id,
-                    i.message.id,
-                )
-                require(key and key.startswith(source + ":"), "This control has expired.")
-                if source == "group":
-                    group = key.split(":")[1]
-                    require(group in e.current(), "That round has ended.")
+            if op == "submit":
+                # A modal needs the initial Discord response. Defer only on a slow lookup.
+                lookup = asyncio.create_task(self.context_for(i, source))
+                _, pending = await asyncio.wait({lookup}, timeout=MODAL_LOOKUP_SECONDS)
+                if pending:
+                    await i.response.defer(ephemeral=True, thinking=True)
+                e, group = await lookup
+            else:
+                e, group = await self.context_for(i, source)
             actor = str(i.user.id)
             if op in ("join", "leave"):
                 return await self.mutate(i, e, op)
@@ -238,6 +252,8 @@ class ChampionsMeeting(commands.Cog):
             if op in ("group", "rooms", "append", "submit", "notify"):
                 k = group or own
                 require(k and (k == own or administrator(i)), "No matching current group.")
+                if op == "submit":
+                    return await self.score_entry(i, e, k, evidence)
                 if op == "notify":
                     return await self.mutate(i, e, "notify", group=k)
                 if room_modal:
@@ -248,24 +264,43 @@ class ChampionsMeeting(commands.Cog):
                         "Space-separated IDs",
                         group=k,
                     )(i)
-                return await self.group_panel(i, e, k, op, evidence)
+                return await self.group_panel(i, e, k, evidence)
             require(administrator(i), "Administrator permission required.")
             await self.dashboard(i, e)
         except Invalid as exc:
             await send(i, str(exc))
+        except asyncio.TimeoutError:
+            await send(i, "The request timed out. Check your group before retrying.")
 
-    async def group_panel(self, i, e, k, op="group", evidence=None):
+    async def score_entry(self, i, e, k, evidence):
+        g = e.groups[k]
+        require(not g["pending"], "A submission is awaiting review.")
+        require(not g["approved"], "This group's results are already approved.")
+
+        async def submit(j, value):
+            await self.mutate(j, e, "submit", group=k, value=value, evidence=evidence)
+
+        if g["n"] == 1:
+            return await race_picker(i, [e.players[u]["name"] for u in g["users"]], 1, submit)
+
+        async def popup(j):
+            await j.response.send_modal(ScoreForm(e, g, submit))
+
+        if i.response.is_done():
+            return await send(i, "Your group is ready.", Panel().button("Open scores", popup))
+        await popup(i)
+
+    async def group_panel(self, i, e, k, evidence=None):
         g = e.groups[k]
         v = Panel()
         if not g["approved"] and k in e.current():
-            if op != "submit":
-                for title, action in (("Add Room IDs", "append"), ("Update Room IDs", "rooms")):
-                    v.button(title, self.form(e, action, title, "Space-separated IDs", group=k))
-                v.button(
-                    "Notify Opponents",
-                    partial(self.mutate, e=e, action="notify", group=k),
-                    disabled=not g["rooms"] or g["notified"],
-                )
+            for title, action in (("Add Room IDs", "append"), ("Update Room IDs", "rooms")):
+                v.button(title, self.form(e, action, title, "Space-separated IDs", group=k))
+            v.button(
+                "Notify Opponents",
+                partial(self.mutate, e=e, action="notify", group=k),
+                disabled=not g["rooms"] or g["notified"],
+            )
             if not g["pending"]:
 
                 async def submit(j, value):
@@ -565,8 +600,12 @@ class ChampionsMeeting(commands.Cog):
         await self.open(interaction, "status")
 
     @cm.command(name="group", description="View your group and coordination link")
-    async def group(self, interaction: discord.Interaction):
-        await self.open(interaction, "group")
+    async def group(
+        self, interaction: discord.Interaction, screenshot: discord.Attachment | None = None
+    ):
+        if screenshot and not (screenshot.content_type or "").startswith("image/"):
+            return await send(interaction, "Attach an image.")
+        await self.open(interaction, "group", evidence=screenshot.url if screenshot else None)
 
     @cm.command(name="rooms", description="Manage your group’s rooms")
     async def rooms(self, interaction: discord.Interaction):

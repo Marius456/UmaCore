@@ -69,6 +69,38 @@ class Form(discord.ui.Modal):
         await self.callback(i, *[x.value.strip() for x in self.children])
 
 
+class ScoreForm(discord.ui.Modal):
+    """Keep the original group order even when names collide or are truncated."""
+
+    def __init__(self, event, group, callback):
+        stage = "Grand Final" if group["n"] == 5 else f"Round {group['stage'][1:]}"
+        suffix = f" • {stage} • Group {group['number']}"
+        title = " ".join(event.name.split())[: 45 - len(suffix)] + suffix
+        super().__init__(title=title, timeout=600)
+        self.callback = callback
+        self.inputs = {}
+        names = [" ".join(event.players[u]["name"].split()) for u in group["users"]]
+        show_slots = len(set(names)) != len(names) or any(not n or len(n) > 45 for n in names)
+        for slot, (uid, name) in enumerate(zip(group["users"], names), 1):
+            if show_slots:
+                name = f"{slot}. {name}"[:45]
+            field = discord.ui.TextInput(
+                label=name,
+                placeholder=f"0–{3 * group['n']} points",
+                style=discord.TextStyle.short,
+                required=True,
+                max_length=2,
+            )
+            self.inputs[uid] = field
+            self.add_item(field)
+
+    async def on_submit(self, i):
+        values = [field.value.strip() for field in self.inputs.values()]
+        if not all(v.isascii() and v.isdigit() and len(v) <= 2 for v in values):
+            return await send(i, "Enter one non-negative whole number per trainer, including zero.")
+        await self.callback(i, " ".join(values))
+
+
 async def send(i, text, view=None):
     kwargs = dict(ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
     if view is not None:

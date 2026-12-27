@@ -7,12 +7,14 @@ Each server can run one CM at a time. Anyone in the server with a human Discord 
 1. Use **Register** on the announcement or `/cm join`. An optional `/link_trainer` link to a club in this server supplies your name. Otherwise CM uses your Discord display name. You can use **Withdraw** or `/cm leave` while registration is open and you have no published assignment.
 2. Check `/cm status` or `/cm group`. Open the coordination link and agree who will create the rooms. Each trainer brings three Umas. Anyone in your group can create any of the rooms.
 3. Optionally select **Add Room IDs** or `/cm rooms`. Enter one or more IDs separated by spaces or commas. **Update Room IDs** replaces the whole list. **Notify Opponents** pings the others once per changed list. Rooms and threads are visible to other users with channel access.
-4. After the races, one person selects **Submit Results** or uses `/cm submit` with an optional screenshot. Use the numbered trainer slots on the group card. Each trainer's best-finishing Uma determines trainer order. Room IDs are optional.
+4. After the races, select **Submit Results** on the group card or use `/cm submit` with an optional screenshot. A private form opens with your group's trainer names. Enter each trainer's total points, including any zeros, and press **Submit**. Only one person needs to submit. If the group takes time to load, choose **Open scores** when prompted.
 5. Check the card for approval or rejection feedback. If rejected, correct the results and resubmit. An administrator can correct an approved score.
 
 ### Reporting scores
 
-Each race gives the three trainers 3, 1 and 0 points in order. **Race orders** lets you select a finish for each race. **Submit totals or counts** accepts either of these examples for a three-race group.
+Each trainer's best-finishing Uma determines trainer order. Each race awards 3, 1 and 0 points. The group total must be 12 for qualification or 20 for the final. For example, Kin enters `7` beside Secretariat, `5` beside Rick Boogs and `0` beside Kin. In a tiebreaker, select the finishing order instead.
+
+For detailed results, open `/cm group` with an optional screenshot. **Race orders** lets you select a finish for each race. **Submit totals or counts** accepts either of these examples for a three-race group.
 
 | Input | Meaning |
 | --- | --- |

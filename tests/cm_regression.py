@@ -200,6 +200,161 @@ class Rules(unittest.TestCase):
         self.assertFalse(e.valid("Final"))
 
 
+class ScoreEntryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.cog = ChampionsMeeting(MagicMock())
+        self.e = event(3)
+        self.names = ["Secretariat", "Rick Boogs", "Kin"]
+        for u, name in zip(self.e.players, self.names):
+            self.e.players[u]["name"] = name
+        draw(self.e)
+        self.cog.store = MagicMock()
+        self.cog.store.active = AsyncMock(return_value=self.e)
+        self.cog.store.db.fetchval = AsyncMock(return_value="group:1")
+        self.cog.store.db.fetchrow = AsyncMock(return_value=None)
+
+        async def change(e, actor, admin, action, **data):
+            e.apply(action, actor, admin, **data)
+            return e
+
+        self.cog.store.change = AsyncMock(side_effect=change)
+        self.button = next(
+            b for b in self.cog.public("group").children if b.label == "Submit Results"
+        )
+
+    def interaction(self, user=3):
+        response = AsyncMock()
+        response.is_done = lambda: response.defer.await_count > 0
+        return SimpleNamespace(
+            guild_id=11,
+            channel_id=22,
+            message=SimpleNamespace(id=123),
+            user=SimpleNamespace(id=user, bot=False),
+            permissions=SimpleNamespace(administrator=False),
+            response=response,
+            followup=AsyncMock(),
+        )
+
+    async def fill(self, form, *values):
+        for field, value in zip(form.children, values, strict=True):
+            field._value = value
+        i = self.interaction()
+        await form.on_submit(i)
+        return i
+
+    async def test_same_modal_and_duplicate_protection(self):
+        slash, button = self.interaction(), self.interaction()
+        image = SimpleNamespace(content_type="image/png", url="https://example.org/proof.png")
+        await self.cog.submit.callback(self.cog, slash, image)
+        await self.button.callback(button)
+        for i in (slash, button):
+            i.response.defer.assert_not_awaited()
+            form = i.response.send_modal.call_args.args[0]
+            self.assertEqual(form.title, "CM22 • Round 1 • Group 1")
+            self.assertEqual([x.to_component_dict()["label"] for x in form.children], self.names)
+            self.assertTrue(
+                all(
+                    x.required and not x.value and x.style == discord.TextStyle.short
+                    for x in form.children
+                )
+            )
+        await self.fill(slash.response.send_modal.call_args.args[0], "7", "5", "0")
+        result = self.e.groups["1"]["pending"]
+        self.assertEqual(result["points"], {"1": 7, "2": 5, "3": 0})
+        self.assertEqual(result["evidence"], image.url)
+        self.assertIsNone(self.e.groups["1"]["approved"])
+        duplicate = await self.fill(form, "0", "5", "7")
+        self.assertIn("awaiting review", duplicate.followup.send.call_args.args[0])
+        self.assertIs(self.e.groups["1"]["pending"], result)
+        for action in ("pending", "approved"):
+            if action == "approved":
+                admin(self.e, "approve", group="1")
+            i = self.interaction()
+            await self.button.callback(i)
+            i.response.send_modal.assert_not_awaited()
+            self.assertTrue(i.response.send_message.call_args.kwargs["ephemeral"])
+
+    async def test_invalid_scores_and_wrong_group(self):
+        for user, key in [(44, "group:1"), (3, "group:99"), (3, None)]:
+            i = self.interaction(user)
+            self.cog.store.db.fetchval.return_value = key
+            await self.button.callback(i)
+            i.response.send_modal.assert_not_awaited()
+            self.assertTrue(i.response.send_message.call_args.kwargs["ephemeral"])
+        i = self.interaction()
+        await self.cog.submit.callback(self.cog, i)
+        form = i.response.send_modal.call_args.args[0]
+        for fields in [
+            ("", "5", "7"),
+            ("-1", "4", "9"),
+            ("1.5", "3", "7"),
+            ("7 5", "0", ""),
+            ("7", "5", "1"),
+            ("8", "4", "0"),
+        ]:
+            reply = await self.fill(form, *fields)
+            sent = reply.followup.send if reply.response.is_done() else reply.response.send_message
+            self.assertTrue(sent.call_args.kwargs["ephemeral"])
+            self.assertIsNone(self.e.groups["1"]["pending"])
+
+    async def test_final_and_tiebreaker(self):
+        admin(self.e, "close")
+        for _ in range(3):
+            finish(self.e)
+            draw(self.e)
+        i = self.interaction()
+        await self.cog.submit.callback(self.cog, i)
+        form = i.response.send_modal.call_args.args[0]
+        self.assertIn("Grand Final", form.title)
+        await self.fill(form, "9", "9", "2")
+        admin(self.e, "approve", group="4")
+        draw(self.e)
+        for use_button in (False, True):
+            i = self.interaction(1)
+            if use_button:
+                self.cog.store.db.fetchval.return_value = "group:5"
+                await self.button.callback(i)
+            else:
+                await self.cog.submit.callback(self.cog, i)
+            i.response.send_modal.assert_not_awaited()
+            selector = i.response.send_message.call_args.kwargs["view"].children[0]
+            self.assertEqual(len(selector.options), 2)
+
+    async def test_slow_lookup_and_duplicate_names(self):
+        self.e.name = "x" * 60
+        for p in self.e.players.values():
+            p["name"] = "a" * 60
+
+        async def slow(guild):
+            await asyncio.sleep(0.01)
+            return self.e
+
+        self.cog.store.active.side_effect = slow
+        i = self.interaction()
+        with patch("bot.commands.cm.cog.MODAL_LOOKUP_SECONDS", 0):
+            await self.button.callback(i)
+        i.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        button = i.followup.send.call_args.kwargs["view"].children[0]
+        self.assertEqual(button.label, "Open scores")
+        j = self.interaction()
+        await button.callback(j)
+        form = j.response.send_modal.call_args.args[0]
+        self.assertLessEqual(len(form.title), 45)
+        labels = [x.to_component_dict()["label"] for x in form.children]
+        self.assertEqual(len(set(labels)), 3)
+        self.assertTrue(all(len(name) <= 45 for name in labels))
+
+    async def test_alternate_methods_in_group(self):
+        i = self.interaction()
+        await self.cog.group.callback(self.cog, i)
+        buttons = {b.label: b for b in i.followup.send.call_args.kwargs["view"].children}
+        self.assertIn("Race orders", buttons)
+        j = self.interaction()
+        await buttons["Submit totals or counts"].callback(j)
+        await self.fill(j.response.send_modal.call_args.args[0], "counts 2 1 0 / 1 2 0 / 0 0 3")
+        self.assertEqual(self.e.groups["1"]["pending"]["points"]["1"], 7)
+
+
 class DiscordTests(unittest.IsolatedAsyncioTestCase):
     async def test_admin_commands_and_dashboard(self):
         cog = ChampionsMeeting(MagicMock())
@@ -332,6 +487,20 @@ class Storage(unittest.IsolatedAsyncioTestCase):
                 e = await s.change(e, "99", True, a)
             with self.assertRaises(Invalid):
                 await s.active(999)
+            stale = e
+            e = await s.change(
+                e,
+                "99",
+                True,
+                "replace",
+                group="1",
+                old=e.groups["1"]["users"][1],
+                user="7",
+                name="Replacement",
+                value="Trainer unavailable",
+            )
+            with self.assertRaisesRegex(Invalid, "Stale"):
+                await s.change(stale, "1", False, "submit", group="1", value="7 5 0")
 
             async def submit():
                 return await s.change(e, "1", False, "submit", group="1", value="9 3 0")
