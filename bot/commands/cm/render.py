@@ -65,14 +65,8 @@ def round_notice(e):
     approved = sum(g["n"] for g in completed)
     pending = any(g["pending"] for g in e.valid().values())
     complete = e.ready() and not tied
-    message = "all assigned groups have finished."
-    if complete:
-        message = "all results are in."
-    elif pending:
-        message = "a correction needs your review."
     lines = [
         f"🏁 **{clean(e.name)} — {label(stage)}{' Complete' if complete else ''}**",
-        f"<@{e.organizer}>, {message}",
         "",
         f"✅ Completed groups · **{len(completed)}/{len(groups)}**",
         f"✅ Completed races · **{approved}/{races}**",

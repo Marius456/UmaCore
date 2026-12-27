@@ -5,7 +5,7 @@ Each server can run one CM at a time. Anyone in the server with a human Discord 
 ## For participants
 
 1. Use **Register** on the announcement or `/cm join`. If you used `/link_trainer` for a club in this server, CM uses that trainer’s in-game name automatically. Otherwise, enter your in-game name in the private registration form. Your registered name stays fixed for the event. You can use **Withdraw** or `/cm leave` while registration is open and you have no published assignment.
-2. Check `/cm status` or `/cm group`. Open the coordination link and agree who will create the rooms. Each trainer brings three Umas. Anyone in your group can create any of the rooms.
+2. Check `/cm status` or `/cm group`. Open the coordination link to your group card in the tournament channel. It mentions the group once and updates in place with rooms and results. Use the attached thread, when available, to agree who will create the rooms. Each trainer brings three Umas. Anyone in your group can create any of the rooms.
 3. Optionally select **Add Room IDs** or `/cm rooms`. Enter one or more IDs separated by spaces or commas. **Update Room IDs** replaces the whole list. **Notify Opponents** pings the others once per changed list. Rooms and threads are visible to other users with channel access.
 4. After the races, select **Submit Results** on the group card or use `/cm submit`. A private form opens with your group's trainer names. Enter each trainer's total points, including any zeros, and press **Submit**. Only one person needs to submit. If the group takes time to load, choose **Open scores** when prompted.
 5. Valid results count immediately. Check the group card and contact an administrator if the scores are wrong. Duplicate submissions are blocked.
@@ -14,7 +14,7 @@ Each server can run one CM at a time. Anyone in the server with a human Discord 
 
 When the field is uneven, the bot may give you one extra **🔄 Filler** group in a qualification round. Use the same three Umas in both groups and race to win. You can finish the groups in either order. Only your **Scoring** assignment counts toward qualification, wins and win rate. Your profile tracks filler appearances separately and includes everyone you raced in opponent history.
 
-Use `/cm group`, `/cm rooms` or `/cm submit` to choose between assignments. Buttons inside a group thread always target that group. Anyone in the group can share rooms or submit all three scores, including the fillers’ scores. For example, if you score 7 as a filler and 3 in your scoring group, your standings show 3. Your opponents keep their actual placements.
+Use `/cm group`, `/cm rooms` or `/cm submit` to choose between assignments. Buttons on a group card always target that group. Anyone in the group can share rooms or submit all three scores, including the fillers’ scores. For example, if you score 7 as a filler and 3 in your scoring group, your standings show 3. Your opponents keep their actual placements.
 
 ### Reporting scores
 
@@ -68,7 +68,7 @@ Rounds 2 and 3 use cumulative qualification points. The bot chooses the extra gr
 
 After registration closes and all groups finish, the bot prepares the next draw, posts a Discord countdown and starts the next stage automatically after five minutes. It announces the groups, mentions the trainers and opens coordination threads. Missing results, pending corrections and unresolved finalist changes block advancement. A correction cancels the previous countdown. The next valid draw or result receives a fresh five minutes.
 
-**View Standings** is available to everyone. Administrators can use **Start Now** to publish immediately or **Pause Progression** to keep the current stage open. While paused, use `/cm manage` to review results, regenerate or swap groups and publish manually. A pause stays in effect across rounds until **Resume Progression**. It does not stop registration, automatic Round 1 grouping or result submission. Countdown deadlines and pauses survive restarts. An overdue transition runs on the next worker check.
+After publishing groups, the bot posts the live leaderboard below the group cards. Scores update there in place until the next publication. Earlier boards remain as snapshots. **View Standings** is available to everyone. Administrators can use **Start Now** to publish immediately or **Pause Progression** to keep the current stage open. While paused, use `/cm manage` to review results, regenerate or swap groups and publish manually. A pause stays in effect across rounds until **Resume Progression**. It does not stop registration, automatic Round 1 grouping or result submission. Countdown deadlines and pauses survive restarts. An overdue transition runs on the next worker check.
 
 Corrections recalculate totals without changing published Swiss assignments. If qualification changes invalidate a published final, review and explicitly void the affected final before redrawing. Voided groups remain recorded. Resolve disputes before completing an event.
 

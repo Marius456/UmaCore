@@ -55,7 +55,8 @@ class Rules(unittest.TestCase):
         finish(e)
         text, view = round_notice(e)
         self.assertEqual(view, "manage_round")
-        for expected in ("<@99>", "1/1", "3/3", "Registration open", "2 more trainers"):
+        self.assertNotIn("<@99>", text)
+        for expected in ("1/1", "3/3", "Registration open", "2 more trainers"):
             self.assertIn(expected, text)
         self.assertNotIn("Round 1 Complete", text)
         e.apply("join", "5", name="Late")
@@ -817,6 +818,39 @@ class ScoreEntryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DiscordTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_board_follows_group_publication(self):
+        e = event(6)
+        admin(e, "close")
+        cog = ChampionsMeeting(MagicMock())
+        worker = cog.delivery
+        worker.db = AsyncMock()
+        channel = MagicMock(id=22)
+        first = MagicMock(id=71, edit=AsyncMock())
+        second = MagicMock(id=72, edit=AsyncMock())
+        channel.send = AsyncMock(side_effect=[first, second])
+        channel.get_partial_message.side_effect = {71: first, 72: second}.__getitem__
+        channel.fetch_message = AsyncMock(side_effect={71: first, 72: second}.__getitem__)
+        refs = {}
+        finish(e)
+        admin(e, "draw")
+        await worker.panel_pages(e, refs, channel, "board", board(e))
+        admin(e, "publish")
+        await worker.panel_pages(e, refs, channel, "board", board(e))
+        self.assertEqual(channel.send.await_count, 2)
+        self.assertIn("Qualification Round 2", channel.send.call_args.args[0])
+        self.assertIn("Standings snapshot", first.edit.call_args.kwargs["content"])
+        self.assertNotIn("⏱", first.edit.call_args.kwargs["content"])
+        self.assertIsNone(first.edit.call_args.kwargs["view"])
+        self.assertEqual(channel.send.call_args.kwargs["allowed_mentions"].users, [])
+        k, g = next(iter(e.current().items()))
+        e.apply("submit", g["users"][0], group=k, value="7 5 0")
+        await worker.panel_pages(e, refs, channel, "board", board(e))
+        self.assertIn("Groups 1/2", second.edit.call_args.kwargs["content"])
+        self.assertTrue(second.edit.call_args.kwargs["view"].is_persistent())
+        await worker.panel_pages(e, refs, channel, "board", board(e))
+        self.assertEqual(channel.send.await_count, 2)
+        first.edit.assert_awaited_once()
+
     async def test_round_notice_delivery_and_controls(self):
         cog = ChampionsMeeting(MagicMock())
         delivery = cog.delivery
@@ -834,7 +868,7 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         refs = {}
         await delivery.round_update(e, refs, channel)
         kwargs = channel.send.call_args.kwargs
-        self.assertEqual([u.id for u in kwargs["allowed_mentions"].users], [99])
+        self.assertEqual(kwargs["allowed_mentions"].users, [])
         manage = kwargs["view"].children[0]
         self.assertEqual(manage.label, "Manage Tournament")
         i = SimpleNamespace(
@@ -868,9 +902,14 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         await standings.callback(i)
         self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
         self.assertIn("Qualification • R1", i.followup.send.call_args.args[0])
+        message.author.id = cog.bot.user.id
+        message.content = edit["content"]
+        message.delete = AsyncMock()
         admin(e, "publish")
         await delivery.round_update(e, refs, channel)
-        self.assertIsNone(message.edit.call_args.kwargs["view"])
+        message.delete.assert_awaited_once()
+        await delivery.round_update(e, refs, channel)
+        message.delete.assert_awaited_once()
         await pause.callback(i)
         self.assertIn("notice has changed", i.followup.send.call_args.args[0])
 
@@ -966,6 +1005,15 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         refs = {}
         await delivery.group(e, refs, channel, "1", e.groups["1"])
         self.assertEqual(refs["group:1"]["thread"], 88)
+        self.assertEqual(set(refs), {"group:1"})
+        self.assertEqual(refs["group:1"]["channel"], 42)
+        self.assertEqual(refs["group:1"]["message"], 88)
+        channel.send.assert_awaited_once()
+        thread.send.assert_not_awaited()
+        self.assertIn(
+            "Submit Results", [b.label for b in channel.send.call_args.kwargs["view"].children]
+        )
+        self.assertEqual(channel.send.call_args.args[0], coordination(e, "1"))
         self.assertEqual(
             [x.id for x in channel.send.call_args.kwargs["allowed_mentions"].users], [1, 2, 3]
         )
@@ -973,9 +1021,16 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         thread.edit = AsyncMock()
         thread.fetch_message = AsyncMock(return_value=MagicMock(edit=AsyncMock()))
         channel.fetch_message = AsyncMock(return_value=MagicMock(edit=AsyncMock(), id=88))
+        e.apply("rooms", "1", group="1", value="001 002")
+        await delivery.group(e, refs, channel, "1", e.groups["1"])
+        update = channel.fetch_message.return_value.edit.call_args.kwargs
+        self.assertIn("001", update["content"])
+        self.assertEqual(update["allowed_mentions"].users, [])
+        channel.send.assert_awaited_once()
+        thread.send.assert_not_awaited()
         finish(e)
         await delivery.group(e, refs, channel, "1", e.groups["1"])
-        edit = thread.fetch_message.return_value.edit.call_args.kwargs
+        edit = channel.fetch_message.return_value.edit.call_args.kwargs
         self.assertIsNone(edit["view"])
         self.assertIn("Group results", edit["content"])
         admin(e, "cancel", value="Test")
@@ -989,6 +1044,83 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         channel.fetch_message = AsyncMock(side_effect=discord.NotFound(MagicMock(), "gone"))
         await delivery.group(e, refs, channel, "1", e.groups["1"])
         self.assertEqual(refs["group:1"]["channel"], 42)
+        self.assertIsNone(refs["group:1"]["thread"])
+        self.assertEqual(channel.send.await_count, 2)
+        self.assertEqual(channel.send.call_args.kwargs["allowed_mentions"].users, [])
+
+    async def test_only_one_card_without_threads(self):
+        bot = MagicMock()
+        bot.get_channel.return_value = None
+        worker = ChampionsMeeting(bot).delivery
+        worker.db = AsyncMock()
+        e = event(3)
+        draw(e)
+        refs = {}
+        card = MagicMock(
+            id=81,
+            edit=AsyncMock(),
+            create_thread=AsyncMock(side_effect=discord.Forbidden(MagicMock(), "denied")),
+        )
+        channel = MagicMock(
+            id=42, send=AsyncMock(return_value=card), fetch_message=AsyncMock(return_value=card)
+        )
+        await worker.group(e, refs, channel, "1", e.groups["1"])
+        self.assertEqual(
+            [u.id for u in channel.send.call_args.kwargs["allowed_mentions"].users], [1, 2, 3]
+        )
+        self.assertTrue(channel.send.call_args.kwargs["view"].is_persistent())
+        await worker.group(e, refs, channel, "1", e.groups["1"])
+        channel.send.assert_awaited_once()
+        self.assertEqual(set(refs), {"group:1"})
+        self.assertEqual(card.edit.call_args.kwargs["allowed_mentions"].users, [])
+
+    async def test_legacy_group_card_consolidation(self):
+        for threaded, authored in ((False, True), (True, True), (False, False)):
+            with self.subTest(threaded=threaded, authored=authored):
+                bot = MagicMock()
+                bot.user.id = 111
+                worker = ChampionsMeeting(bot).delivery
+                worker.db = AsyncMock()
+                e = event(3)
+                draw(e)
+                thread = MagicMock(id=88, archived=False, send=AsyncMock())
+                bot.get_channel.return_value = thread if threaded else None
+                starter = MagicMock(
+                    id=88, content="old starter", edit=AsyncMock(), delete=AsyncMock()
+                )
+                card = MagicMock(
+                    id=99,
+                    content="old card",
+                    edit=AsyncMock(),
+                    delete=AsyncMock(),
+                    create_thread=AsyncMock(side_effect=discord.Forbidden(MagicMock(), "denied")),
+                )
+                keep, obsolete = (starter, card) if threaded else (card, starter)
+                obsolete.author.id = 111 if authored else 222
+                channel = MagicMock(
+                    id=42,
+                    send=AsyncMock(),
+                    fetch_message=AsyncMock(side_effect={88: starter, 99: card}.__getitem__),
+                )
+                thread.fetch_message = AsyncMock(return_value=card)
+                refs = {
+                    "announce:1": dict(channel=42, message=88, content="|old starter", thread=None),
+                    "group:1": dict(
+                        channel=88 if threaded else 42,
+                        message=99,
+                        content="group|old card",
+                        thread=88 if threaded else None,
+                    ),
+                }
+                await worker.group(e, refs, channel, "1", e.groups["1"])
+                channel.send.assert_not_awaited()
+                thread.send.assert_not_awaited()
+                self.assertEqual(set(refs), {"group:1"})
+                self.assertEqual(refs["group:1"]["message"], keep.id)
+                self.assertEqual(refs["group:1"]["channel"], 42)
+                self.assertTrue(keep.edit.call_args.kwargs["view"].is_persistent())
+                self.assertEqual(obsolete.delete.await_count, int(authored))
+                keep.delete.assert_not_awaited()
 
 
 @unittest.skipUnless(
@@ -1084,11 +1216,12 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             await Delivery(cog).tick()
             e = await s.active(11)
             self.assertEqual(e.draft["stage"], "Q2")
-            self.assertEqual(await db.fetchval("SELECT count(*) FROM cm_messages"), 7)
+            self.assertEqual(await db.fetchval("SELECT count(*) FROM cm_messages"), 5)
             self.assertEqual(await db.fetchval("SELECT count(*) FROM cm_race_results"), 3)
             with self.assertRaises(Invalid):
                 await s.change(event(), "99", True, "publish")
             channel.send.return_value.edit = AsyncMock()
+            channel.get_partial_message.return_value = channel.send.return_value
             channel.fetch_message = AsyncMock(return_value=channel.send.return_value)
             channel.get_partial_message.return_value = channel.send.return_value
 
@@ -1180,8 +1313,12 @@ class Storage(unittest.IsolatedAsyncioTestCase):
                 6,
             )
             channel.send.return_value.edit = AsyncMock()
+            channel.get_partial_message.return_value = channel.send.return_value
             channel.fetch_message = AsyncMock(return_value=channel.send.return_value)
             await Delivery(cog).deliver(event_id)
+            self.assertIn("Qualification Round 1", channel.send.call_args.args[0])
+            self.assertIn("Groups 0/2", channel.send.call_args.args[0])
+            self.assertIn("Group 2", channel.send.await_args_list[-2].args[0])
             sent = channel.send.await_count
             await db.execute(
                 """INSERT INTO cm_delivery_queue(event,revision,notice)
@@ -1194,7 +1331,7 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 await db.fetchval(
                     """SELECT count(*) FROM cm_messages WHERE event=$1
-                                              AND kind LIKE 'announce:%'""",
+                                              AND kind LIKE 'group:%'""",
                     event_id,
                 ),
                 2,
