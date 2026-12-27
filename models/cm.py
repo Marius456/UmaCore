@@ -202,7 +202,7 @@ class Store:
                     int(actor),
                     g["rooms"],
                 )
-            if k != data.get("group"):
+            if k != data.get("group") or g.get("partial"):
                 continue
             if action in ("submit", "correct", "override"):
                 result = g["pending"] or approved
@@ -252,6 +252,7 @@ class Store:
             "remove",
             "leave",
             "submit",
+            "undo_race",
             "approve",
             "override",
             "publish",

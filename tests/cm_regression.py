@@ -161,6 +161,34 @@ class Rules(unittest.TestCase):
             with self.assertRaises(Invalid):
                 admin(e, "publish", automatic=True)
 
+    def test_partial_final_guards_and_totals_only(self):
+        e = event(3)
+        admin(e, "close")
+        for _ in range(3):
+            finish(e)
+            draw(e)
+        for user, order in [("4", "123"), ("1", "112")]:
+            with self.assertRaises(Invalid):
+                e.apply("submit", user, group="4", race=1, value="races " + order)
+        e.apply("submit", "1", group="4", race=1, value="races 123")
+        self.assertIn("1/5 races saved", coordination(e, "4"))
+        self.assertIn("10/14", " ".join(board(e)))
+        self.assertEqual(e.table(True)[0]["3"], [0, None, None, None, None])
+        with self.assertRaises(Invalid):
+            e.apply("submit", "2", group="4", race=1, value="races 312")
+        with self.assertRaises(Invalid):
+            finish(e, "7 7 6")
+        with self.assertRaises(Invalid):
+            e.apply("undo_race", "1", group="4", value="wrong order")
+        admin(e, "undo_race", group="4", value="wrong order")
+        self.assertEqual(sum(e.table(True)[1].values()), 0)
+        finish(e, "7 7 6")
+        draw(e)
+        lines = " ".join(board(e, section="final"))
+        self.assertIn("Totals only", lines)
+        self.assertNotIn("R1 R2", lines)
+        self.assertIn("Tiebreaker • Group", lines)
+
     def test_automatic_championship_and_correction(self):
         e = event(3)
         admin(e, "close")
@@ -767,9 +795,26 @@ class ScoreEntryTests(unittest.IsolatedAsyncioTestCase):
             draw(self.e)
         i = self.interaction()
         await self.cog.submit.callback(self.cog, i)
-        form = i.response.send_modal.call_args.args[0]
-        self.assertIn("Grand Final", form.title)
-        await self.fill(form, "9", "9", "2")
+        message = i.response.send_message.call_args
+        for race, order in enumerate(("132", "132", "213", "213", "213"), 1):
+            self.assertIn(f"Grand Final · Race {race} of 5", message.args[0])
+            selector = message.kwargs["view"].children[0]
+            self.assertEqual(len(selector.options), 6)
+            selector._values = [order]
+            j = self.interaction()
+            await selector.callback(j)
+            message = j.followup.send.call_args
+            self.assertEqual(sum(self.e.table(True)[1].values()), race * 4)
+            if race < 5:
+                self.assertFalse(self.e.advance_at)
+                self.assertFalse(self.e.ready())
+            if race == 2:
+                self.cog.store.db.fetchval.return_value = "group:4"
+                i = self.interaction(1)
+                await self.button.callback(i)
+                message = i.response.send_message.call_args
+        self.assertEqual(self.e.table(True)[0]["1"], [3, 3, 1, 1, 1])
+        self.assertIn("complete", message.args[0])
         draw(self.e)
         for use_button in (False, True):
             i = self.interaction(1)
@@ -1227,7 +1272,32 @@ class Storage(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(e.stage, stage)
                 for k, g in list(e.current().items()):
-                    raw = {1: "races 321", 3: "counts 2 1 0 1 2 0 0 0 3", 5: "9 9 2"}[g["n"]]
+                    if g["n"] == 5:
+                        for race, order in enumerate(("132", "132", "213", "213", "213"), 1):
+                            old = e
+                            await s.change(
+                                e,
+                                g["users"][0],
+                                False,
+                                "submit",
+                                group=k,
+                                race=race,
+                                value="races " + order,
+                            )
+                            e = await s.active(11)
+                            self.assertEqual(sum(e.table(True)[1].values()), race * 4)
+                            with self.assertRaises(Invalid):
+                                await s.change(
+                                    old,
+                                    g["users"][1],
+                                    False,
+                                    "submit",
+                                    group=k,
+                                    race=race,
+                                    value="races 321",
+                                )
+                        continue
+                    raw = {1: "races 321", 3: "counts 2 1 0 1 2 0 0 0 3"}[g["n"]]
                     e = await s.change(e, g["users"][0], False, "submit", group=k, value=raw)
                 await Delivery(cog).tick()
                 e = await s.active(11)

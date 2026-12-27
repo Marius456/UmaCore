@@ -131,7 +131,7 @@ async def show(i, lines, view=None):
         await send(i, "Actions", view)
 
 
-async def race_picker(i, users, n, callback, orders=()):
+async def race_picker(i, users, n, callback, orders=(), *, prompt=None):
     options = []
     from itertools import permutations
 
@@ -149,6 +149,6 @@ async def race_picker(i, users, n, callback, orders=()):
 
     await send(
         i,
-        f"Race {len(orders) + 1} of {n} · Select best to worst",
+        prompt or f"Race {len(orders) + 1} of {n} · Select best to worst",
         Panel().choose("Finish order", options, choose),
     )

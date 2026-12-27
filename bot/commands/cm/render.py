@@ -122,7 +122,11 @@ def round_notice(e):
 def progress(e):
     groups = e.current()
     counts = Counter(map(status, groups.values()))
-    races = sum(g["n"] for g in e.valid().values() if g["approved"] and g["n"] > 1)
+    races = sum(
+        g["n"] if g["approved"] else len(g.get("partial", []))
+        for g in e.valid().values()
+        if g["n"] > 1
+    )
     q1 = len(e.valid("Q1")) + (len(e.waiting()) + 2) // 3
     expected = 3 * q1 + 6 * ((len(e.active) + 2) // 3) + 5
     lines = [
@@ -166,17 +170,24 @@ def board(e, *, summary=False, section=None):
         if not rows:
             continue
         header = "Grand Final • R1 R2 R3 R4 R5" if final else "Qualification • R1 R2 R3"
-        lines.append(f"**{header} • Total**")
+        totals_only = final and any(
+            g["approved"] and not g["approved"]["orders"] for g in e.valid("Final").values()
+        )
+        lines.append("**Grand Final • Totals only**" if totals_only else f"**{header} • Total**")
         scores = totals
         if final and e.champion:
             scores = {u: (int(u == e.champion), p) for u, p in totals.items()}
         for rank, u in ranked(scores):
             values = " ".join("–" if p is None else str(p) for p in rows[u])
+            if totals_only:
+                values = ""
             suffix = tags.get(u, "") if not final else ("🏆" if u == e.champion else "")
             lines.append(
                 f"`{rank:>3}. {clean(e.players[u]['name'])[:22]:22} {values} | {totals[u]:>2}` {suffix}"
             )
-    lines.extend(f"Group {g['number']} (#{k}) · {status(g)}" for k, g in e.current().items())
+    for k, g in e.current().items():
+        prefix = "Tiebreaker • " if g["stage"].startswith("TB") else ""
+        lines.append(f"{prefix}Group {g['number']} (#{k}) · {status(g)}")
     return lines
 
 
@@ -259,6 +270,10 @@ def coordination(e, k, *, review=False):
         lines.extend(result_lines(e, g, g["approved"]))
     elif not g["pending"]:
         lines.extend([slots, f"{races} • Racing"])
+        if g.get("partial"):
+            lines.append(f"**{len(g['partial'])}/5 races saved** · First → second → third")
+            for number, order in enumerate(g["partial"], 1):
+                lines.append(f"R{number} · " + " → ".join(trainer_mention(g, u) for u in order))
         if e.settings:
             lines.append(e.settings)
         if g["deadline"]:

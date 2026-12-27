@@ -7,7 +7,7 @@ Each server can run one CM at a time. Anyone in the server with a human Discord 
 1. Use **Register** on the announcement or `/cm join`. If you used `/link_trainer` for a club in this server, CM uses that trainer’s in-game name automatically. Otherwise, enter your in-game name in the private registration form. Your registered name stays fixed for the event. You can use **Withdraw** or `/cm leave` while registration is open and you have no published assignment.
 2. Check `/cm status` or `/cm group`. Open the coordination link to your group card. The bot mentions the group in the tournament channel and posts the controls in a message inside the thread. When threads are unavailable, the controls stay on the main-channel card. Each trainer brings three Umas. Anyone in your group can create any of the rooms.
 3. Optionally select **Add Room IDs** or `/cm rooms`. Enter one or more IDs separated by spaces or commas. **Update Room IDs** replaces the whole list. **Notify Opponents** pings the others once per changed list. Rooms and threads are visible to other users with channel access.
-4. After the races, select **Submit Results** on the group card or use `/cm submit`. A private form opens with your group's trainer names. Enter each trainer's total points, including any zeros, and press **Submit**. Only one person needs to submit. If the group takes time to load, choose **Open scores** when prompted.
+4. In qualification, after all three races, select **Submit Results** on the group card or use `/cm submit`. A private form opens with your group's trainer names. Enter each trainer's total points, including any zeros, and press **Submit**. Only one person needs to submit. If the group takes time to load, choose **Open scores** when prompted.
 5. Valid results count immediately. Check the group card and contact an administrator if the scores are wrong. Duplicate submissions are blocked.
 
 ### Racing twice as a filler
@@ -19,6 +19,10 @@ Use `/cm group`, `/cm rooms` or `/cm submit` to choose between assignments. Butt
 ### Reporting scores
 
 Each trainer's best-finishing Uma determines trainer order. Each race awards 3, 1 and 0 points. The group total must be 12 for qualification or 20 for the final. For example, Kin enters `7` beside Secretariat, `5` beside Rick Boogs and `0` beside Kin. In a tiebreaker, select the finishing order of all three trainers, including any filler. A filler can finish first without winning the tie. Report mistakes promptly to an administrator during the five-minute countdown.
+
+In the **Grand Final**, choose **Submit Results** or use `/cm submit` after each race. Select the trainers in finishing order from first to third. Each selection immediately saves all three scores, updates the standings and opens the next race. You can close the menu and any finalist can resume with the same button. Race five completes the final and triggers the championship or tiebreaker countdown.
+
+If you only have final totals or placement counts, use **Submit totals or counts** in `/cm group` before entering any individual races. The scoreboard shows totals only because the exact order of each race is unknown.
 
 For detailed results, open `/cm group`. **Race orders** lets you select a finish for each race. **Submit totals or counts** accepts either of these examples for a three-race group.
 
@@ -70,7 +74,7 @@ After registration closes and all groups finish, the bot prepares the next draw,
 
 After publishing groups, the bot posts the live leaderboard below the group cards. Scores update there in place until the next publication. Earlier boards remain as snapshots. **View Standings** is available to everyone. Administrators can use **Start Now** to publish immediately or **Pause Progression** to keep the current stage open. While paused, use `/cm manage` to review results, regenerate or swap groups and publish manually. A pause stays in effect across rounds until **Resume Progression**. It does not stop registration, automatic Round 1 grouping or result submission. Countdown deadlines and pauses survive restarts. An overdue transition runs on the next worker check.
 
-Corrections recalculate totals without changing published Swiss assignments. If qualification changes invalidate a published final, review and explicitly void the affected final before redrawing. Voided groups remain recorded. Resolve disputes before completing an event.
+During an unfinished final, use **Groups & results** → **Undo last race** with a reason to remove the most recent finish. After all five races, use **Correct** with the full set of orders, for example `races 132 132 213 213 213`. Corrections recalculate totals without changing published Swiss assignments. If qualification changes invalidate a published final, review and explicitly void the affected final before redrawing. Voided groups remain recorded. Resolve disputes before completing an event.
 
 ### Ties and finals
 

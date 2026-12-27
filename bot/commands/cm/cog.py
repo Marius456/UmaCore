@@ -158,6 +158,8 @@ class ChampionsMeeting(commands.Cog):
             if action == "draw" and "value" in kw:
                 kw["heat"] = kw.pop("value").split()
             new = await self.store.change(e, str(i.user.id), administrator(i), action, **kw)
+            if action == "submit" and new.groups[kw["group"]].get("partial"):
+                return await self.score_entry(i, new, kw["group"])
             if (
                 action != "submit"
                 and not new.draft
@@ -186,6 +188,7 @@ class ChampionsMeeting(commands.Cog):
                 "reject",
                 "reopen",
                 "override",
+                "undo_race",
                 "refill",
                 "correct",
             ):
@@ -425,6 +428,17 @@ class ChampionsMeeting(commands.Cog):
         async def submit(j, value):
             await self.mutate(j, e, "submit", group=k, value=value)
 
+        if g["stage"] == "Final":
+            race = len(g.get("partial", [])) + 1
+
+            async def save_race(j, value):
+                await self.mutate(j, e, "submit", group=k, value=value, race=race)
+
+            prompt = f"Grand Final · Race {race} of 5 · Select first → second → third"
+            if race > 1:
+                prompt = f"Saved {race - 1}/5 races. You can resume with /cm submit.\n" + prompt
+            return await race_picker(i, self.race_names(e, g), 1, save_race, prompt=prompt)
+
         if g["n"] == 1:
             return await race_picker(i, self.race_names(e, g), 1, submit)
 
@@ -451,6 +465,8 @@ class ChampionsMeeting(commands.Cog):
                 await self.mutate(j, e, "submit", group=k, value=value)
 
             async def races(j):
+                if g["stage"] == "Final":
+                    return await self.score_entry(j, e, k)
                 await race_picker(j, self.race_names(e, g), g["n"], submit)
 
             async def summary(j):
@@ -468,7 +484,7 @@ class ChampionsMeeting(commands.Cog):
                 )
 
             v.button("Race orders", races)
-            if g["n"] != 1:
+            if g["n"] != 1 and not g.get("partial"):
                 v.button("Submit totals or counts", summary)
         text = coordination(e, k)
         text += await self.group_link(e, k)
@@ -626,6 +642,10 @@ class ChampionsMeeting(commands.Cog):
                 v.button("Correct", self.exceptional(e, "correct", group=k))
             elif k in e.current():
                 v.button("Coordinate", partial(self.group_panel, e=e, k=k))
+                if g.get("partial"):
+                    v.button(
+                        "Undo last race", self.exceptional(e, "undo_race", group=k), danger=True
+                    )
                 v.button("Override score", self.exceptional(e, "override", group=k), danger=True)
                 if g.get("fillers") and (g["n"] != 1 or e.tie["origin"] == "Q3"):
 

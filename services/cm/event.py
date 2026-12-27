@@ -48,6 +48,7 @@ ADMIN = {
     "cancel",
     "complete",
     "override",
+    "undo_race",
     "reopen",
     "deadline",
     "refill",
@@ -221,6 +222,10 @@ class Event:
                 for u in g["users"]:
                     rows[u] = [None] * 5
                     totals[u] = 0
+                    for index, order in enumerate(g.get("partial", [])):
+                        points = (3, 1, 0)[order.index(u)]
+                        rows[u][index] = points
+                        totals[u] += points
                     if result:
                         totals[u] = result["points"][u]
                         if result["orders"]:
@@ -609,12 +614,37 @@ class Event:
                     "Supply distinct room IDs within the race count.",
                 )
                 g.update(rooms=rooms, notified=False)
+        elif action == "undo_race":
+            require(value and g.get("partial"), "Provide a reason and select an unfinished final.")
+            g["partial"].pop()
         elif action in ("submit", "correct", "override"):
             require(not g["pending"], "A submission is awaiting review.")
             require(bool(g["approved"]) == (action == "correct"), "Check current result status.")
             if action in ("correct", "override"):
                 require(data.get("reason", "").strip(), "A reason is required.")
+            if "race" in data:
+                orders = g.get("partial", [])
+                require(
+                    action == "submit"
+                    and g["stage"] == "Final"
+                    and data["race"] == len(orders) + 1,
+                    "Race changed. Reopen /cm submit for the next race.",
+                )
+                order = score(g["users"], 1, value)["orders"][0]
+                orders = [*orders, order]
+                if len(orders) < g["n"]:
+                    g["partial"] = orders
+                    return
+                # Submit the complete set through the same validator and audit path as bulk orders.
+                slots = {u: str(i) for i, u in enumerate(g["users"], 1)}
+                value = "races " + " ".join("".join(slots[u] for u in row) for row in orders)
+            else:
+                require(
+                    action == "override" or not g.get("partial"),
+                    "Finish the remaining races with /cm submit.",
+                )
             result = score(g["users"], g["n"], value)
+            g.pop("partial", None)
             result.update(
                 id=str(uuid4()),
                 actor=actor,
