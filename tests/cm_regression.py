@@ -68,7 +68,7 @@ class Rules(unittest.TestCase):
         admin(e, "close")
         admin(e, "draw")
         text, view = round_notice(e)
-        self.assertEqual(view, "review_round")
+        self.assertEqual(view, "auto_round")
         for expected in ("Round 1 Complete", "2/2", "6/6", "Round 2 matchmaking prepared"):
             self.assertIn(expected, text)
         admin(e, "publish")
@@ -118,10 +118,119 @@ class Rules(unittest.TestCase):
         admin(e, "correct", group="4", value="9 9 2", reason="Review")
         admin(e, "approve", group="4")
         draw(e)
-        finish(e, "races 21")
+        finish(e, "races 213")
         card = coordination(e, "5")
         self.assertIn("**#1** · Trainer 2", card)
         self.assertNotIn("points", card)
+
+    def test_restart_pause_and_corrections(self):
+        from dataclasses import asdict
+
+        with patch("services.cm.event.time", return_value=1000):
+            e = event(6)
+            draw(e)
+            finish(e)
+            self.assertFalse(e.advance_at)
+            admin(e, "close")
+            admin(e, "draw")
+            self.assertEqual(e.advance_at, 1300)
+            with self.assertRaises(Invalid):
+                admin(e, "publish", automatic=True)
+            with self.assertRaises(Invalid):
+                e.apply("pause", "1")
+            admin(e, "pause")
+            self.assertFalse(e.advance_at)
+            self.assertEqual(round_notice(e)[1], "paused_round")
+        with patch("services.cm.event.time", return_value=1700):
+            e = Event(**asdict(e))
+            self.assertTrue(e.paused)
+            with self.assertRaises(Invalid):
+                admin(e, "publish", automatic=True)
+            admin(e, "resume")
+            self.assertEqual(e.advance_at, 2000)
+            admin(e, "correct", group="1", value="7 5 0", reason="Fix")
+            self.assertFalse(e.advance_at)
+            self.assertFalse(e.draft)
+            admin(e, "approve", group="1")
+            admin(e, "draw")
+        with patch("services.cm.event.time", return_value=2001):
+            admin(e, "publish", automatic=True)
+            self.assertEqual(e.stage, "Q2")
+            self.assertFalse(e.advance_at)
+            with self.assertRaises(Invalid):
+                admin(e, "publish", automatic=True)
+
+    def test_automatic_championship_and_correction(self):
+        e = event(3)
+        admin(e, "close")
+        for _ in range(3):
+            finish(e)
+            admin(e, "draw")
+            with patch("services.cm.event.time", return_value=e.advance_at):
+                admin(e, "publish", automatic=True)
+        finish(e, "9 9 2")
+        admin(e, "draw")
+        self.assertEqual(e.draft["fillers"], ["3"])
+        with patch("services.cm.event.time", return_value=e.advance_at):
+            admin(e, "publish", automatic=True)
+        with self.assertRaises(Invalid):
+            finish(e, "races 21")
+        e.apply("rooms", "3", group="5", value="00077")
+        e.apply("submit", "3", group="5", value="races 321")
+        self.assertEqual(e.selected(True), ["2"])
+        self.assertEqual(e.table(True)[1], {"1": 9, "2": 9, "3": 2})
+        self.assertEqual(e.next_action(), "complete")
+        admin(e, "correct", group="5", value="races 312", reason="Wrong order")
+        self.assertFalse(e.advance_at)
+        admin(e, "approve", group="5")
+        self.assertEqual(e.selected(True), ["1"])
+        with patch("services.cm.event.time", return_value=e.advance_at):
+            admin(e, "complete", automatic=True)
+        self.assertEqual(e.champion, "1")
+        self.assertFalse(e.advance_at)
+        self.assertIn("Champion · <@1>", " ".join(board(e, summary=True)))
+
+    def test_qualification_filler_wins_do_not_advance(self):
+        e = event(4)
+        admin(e, "close")
+        for _ in range(2):
+            finish(e, "4 4 4")
+            draw(e)
+        for k, g in list(e.current().items()):
+            e.apply("submit", g["users"][0], group=k, value="0 9 3" if g["fillers"] else "7 5 0")
+        standings = e.table()
+        contenders = e.tie["remaining"][:]
+        self.assertEqual(len(contenders), 2)
+        admin(e, "draw")
+        filler = e.draft["fillers"][0]
+        self.assertNotIn(filler, contenders)
+        with patch("services.cm.event.time", return_value=e.advance_at):
+            admin(e, "publish", automatic=True)
+        k = next(iter(e.current()))
+        e.apply("submit", filler, group=k, value="races 321")
+        self.assertEqual(e.table(), standings)
+        self.assertEqual(e.decisions["Q"]["winners"], [contenders[1]])
+        self.assertNotIn(contenders[0], e.selected(False))
+        admin(e, "draw")
+        self.assertEqual(e.draft["stage"], "Final")
+        self.assertTrue(e.advance_at)
+
+    def test_qualification_tie_filler_and_manual_heat(self):
+        e = event(6)
+        admin(e, "close")
+        for n in range(3):
+            if n:
+                draw(e)
+            finish(e, "4 4 4")
+        self.assertFalse(e.advance_at)
+        self.assertIsNone(e.next_action())
+        admin(e, "draw", heat=["1", "2", "3"])
+        self.assertFalse(e.advance_at)
+        admin(e, "publish")
+        finish(e, "races 123")
+        self.assertEqual(len(e.tie["remaining"]), 5)
+        with self.assertRaises(Invalid):
+            score("ab", 1, "races 12")
 
     def test_scoring(self):
         for n, size in [(3, 52), (5, 156)]:
@@ -228,14 +337,18 @@ class Rules(unittest.TestCase):
                 while e.tie:
                     e.prepare(e.tie["remaining"][:3])
                     admin(e, "publish")
-                    self.assertFalse(next(iter(e.current().values()))["fillers"])
+                    self.assertEqual(len(next(iter(e.current().values()))["users"]), 3)
                     finish(e, "races " + "123"[: len(next(iter(e.current().values()))["users"])])
                 draw(e)
                 self.assertFalse(next(iter(e.current().values()))["fillers"])
                 finish(e, "races 123 123 123 123 123")
                 admin(e, "complete")
                 stats = statistics([e])
-                self.assertEqual(sum(s["fillers"] for s in stats.values()), 3 * ((-size) % 3))
+                self.assertEqual(
+                    sum(s["fillers"] for s in stats.values()),
+                    3 * ((-size) % 3)
+                    + sum(len(g["fillers"]) for g in e.valid().values() if g["n"] == 1),
+                )
                 self.assertEqual(sum(s["wins"] for s in stats.values()), 9 * (size // 3) + 5)
                 for u, record in stats.items():
                     self.assertEqual(record["known"], 14 if u in e.table(True)[1] else 9)
@@ -374,7 +487,7 @@ class Rules(unittest.TestCase):
         finish(e, "9 9 2")
         self.assertTrue(e.tie)
         draw(e)
-        finish(e, "races 21")
+        finish(e, "races 213")
         admin(e, "complete")
         self.assertEqual(e.champion, e.decisions["F"]["tied"][1])
         self.assertIsNone(round_notice(e))
@@ -666,7 +779,7 @@ class ScoreEntryTests(unittest.IsolatedAsyncioTestCase):
                 await self.cog.submit.callback(self.cog, i)
             i.response.send_modal.assert_not_awaited()
             selector = i.response.send_message.call_args.kwargs["view"].children[0]
-            self.assertEqual(len(selector.options), 2)
+            self.assertEqual(len(selector.options), 6)
 
     async def test_slow_lookup_and_duplicate_names(self):
         self.e.name = "x" * 60
@@ -745,20 +858,20 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         edit = message.edit.call_args.kwargs
         self.assertEqual(edit["allowed_mentions"].users, [])
         self.assertTrue(edit["view"].is_persistent())
-        review, standings = edit["view"].children
-        self.assertEqual([review.label, standings.label], ["Review Matchmaking", "View Standings"])
-        await review.callback(i)
-        self.assertIn("Draft", i.followup.send.call_args.args[0])
+        standings, pause, start = edit["view"].children
+        self.assertEqual([pause.label, start.label], ["Pause Progression", "Start Now"])
+        self.assertIn(f"<t:{e.advance_at}:R>", edit["content"])
         i.permissions.administrator = False
-        await review.callback(i)
-        self.assertIn("Administrator permission required", i.followup.send.call_args.args[0])
+        for button in (pause, start):
+            await button.callback(i)
+            self.assertIn("Administrator permission required", i.followup.send.call_args.args[0])
         await standings.callback(i)
         self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
         self.assertIn("Qualification • R1", i.followup.send.call_args.args[0])
         admin(e, "publish")
         await delivery.round_update(e, refs, channel)
         self.assertIsNone(message.edit.call_args.kwargs["view"])
-        await review.callback(i)
+        await pause.callback(i)
         self.assertIn("notice has changed", i.followup.send.call_args.args[0])
 
     async def test_admin_commands_and_dashboard(self):
@@ -788,7 +901,7 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
             if round_index:
                 draw(e)
             finish(e, "4 4 4")
-        self.assertIn("Arrange heat • select two or three trainers", await controls())
+        self.assertIn("Arrange heat • select three trainers", await controls())
         i.permissions.administrator = False
         await cog.dashboard(i, e)
         self.assertNotIn("view", i.response.send_message.call_args.kwargs)
@@ -891,6 +1004,9 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             db.pool.set_connect_args(dsn=db.url, server_settings={"search_path": schema})
             await db.pool.expire_connections()
             await db.execute(CM_SCHEMA)
+            await db.execute("""ALTER TABLE cm_group_members DROP CONSTRAINT cm_filler_stage,
+                ADD CHECK (NOT is_filler OR stage IN ('Q1','Q2','Q3'))""")
+            await db.execute(CM_SCHEMA)
             await db.execute(CM_SCHEMA)
             s = Store(db)
             e = await s.create(event(0), True)
@@ -899,6 +1015,19 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             e = await s.change(e, "99", True, "close")
             with self.assertRaises(Invalid):
                 await s.active(999)
+            # Restore the previous primary key on populated rows and upgrade in place.
+            await db.execute("""
+                ALTER TABLE cm_group_members DROP COLUMN is_filler;
+                ALTER TABLE cm_group_members ADD PRIMARY KEY(event,stage,uid);
+            """)
+            await db.execute(CM_SCHEMA)
+            self.assertEqual(
+                await db.fetchval(
+                    "SELECT count(*) FROM cm_group_members WHERE event=$1 AND NOT is_filler",
+                    UUID(e.id),
+                ),
+                6,
+            )
             stale = e
             with self.assertRaises(Invalid):
                 await s.change(
@@ -959,20 +1088,70 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await db.fetchval("SELECT count(*) FROM cm_race_results"), 3)
             with self.assertRaises(Invalid):
                 await s.change(event(), "99", True, "publish")
-            for _ in range(10):
-                if e.stage == "Final":
-                    break
-                if not e.draft:
-                    e = await s.change(e, "99", True, "draw", heat=e.tie.get("remaining", [])[:3])
-                e = await s.change(e, "99", True, "publish")
+            channel.send.return_value.edit = AsyncMock()
+            channel.fetch_message = AsyncMock(return_value=channel.send.return_value)
+            channel.get_partial_message.return_value = channel.send.return_value
+
+            async def expire(state):
+                self.assertGreater(state.advance_at, 0)
+                await db.execute(
+                    """UPDATE cm_tournaments SET snapshot=jsonb_set(snapshot,'{advance_at}','1')
+                    WHERE id=$1""",
+                    UUID(state.id),
+                )
+                worker = Delivery(cog)
+                worker.check = False
+                await worker.tick()
+
+            # An idle worker must pick up a due countdown with an empty delivery queue.
+            e = await s.change(e, "99", True, "pause")
+            await Delivery(cog).tick()
+            e = await Store(db).active(11)
+            self.assertTrue(e.paused)
+            self.assertFalse(e.advance_at)
+            e = await s.change(e, "99", True, "resume")
+            await Delivery(cog).tick()
+            self.assertEqual(await db.fetchval("SELECT count(*) FROM cm_delivery_queue"), 0)
+            for stage in ("Q2", "Q3", "Final", "TB1"):
+                await expire(e)
+                e = await s.active(11)
+                if e.stage.startswith("TB") and e.tie["origin"] == "Q3":
+                    g = next(iter(e.current().values()))
+                    e = await s.change(
+                        e,
+                        g["users"][0],
+                        False,
+                        "submit",
+                        group=next(iter(e.current())),
+                        value="races 123",
+                    )
+                    await Delivery(cog).tick()
+                    await expire(await s.active(11))
+                    e = await s.active(11)
+                if stage == "TB1":
+                    self.assertTrue(e.stage.startswith("TB"))
+                    self.assertEqual(e.tie["origin"], "Final")
+                    self.assertEqual(
+                        await db.fetchval(
+                            "SELECT count(*) FROM cm_group_members WHERE event=$1 AND stage=$2 AND is_filler",
+                            UUID(e.id),
+                            e.stage,
+                        ),
+                        1,
+                    )
+                else:
+                    self.assertEqual(e.stage, stage)
                 for k, g in list(e.current().items()):
-                    raw = {
-                        1: "races " + "123"[: len(g["users"])],
-                        3: "counts 2 1 0 1 2 0 0 0 3",
-                        5: "15 5 0",
-                    }[g["n"]]
+                    raw = {1: "races 321", 3: "counts 2 1 0 1 2 0 0 0 3", 5: "9 9 2"}[g["n"]]
                     e = await s.change(e, g["users"][0], False, "submit", group=k, value=raw)
-            e = await s.change(e, "99", True, "complete")
+                await Delivery(cog).tick()
+                e = await s.active(11)
+            await expire(e)
+            e = (await s.history(11))[0]
+            self.assertEqual(e.champion, e.decisions["F"]["tied"][1])
+            self.assertEqual(
+                await db.fetchval("SELECT count(*) FROM cm_messages WHERE kind='summary'"), 1
+            )
             self.assertEqual((await s.history(11))[0].champion, e.champion)
             self.assertEqual(await s.history(22), [])
             new = await s.create(event(0), True)
@@ -1019,19 +1198,6 @@ class Storage(unittest.IsolatedAsyncioTestCase):
                     event_id,
                 ),
                 2,
-            )
-            # Restore the previous primary key on populated rows and upgrade in place.
-            await db.execute("""
-                ALTER TABLE cm_group_members DROP COLUMN is_filler;
-                ALTER TABLE cm_group_members ADD PRIMARY KEY(event,stage,uid);
-            """)
-            await db.execute(CM_SCHEMA)
-            self.assertEqual(
-                await db.fetchval(
-                    "SELECT count(*) FROM cm_group_members WHERE event=$1 AND NOT is_filler",
-                    event_id,
-                ),
-                6,
             )
             new = await s.change(new, "8", False, "join", name="Late")
             before_lock = new
@@ -1081,7 +1247,7 @@ class Storage(unittest.IsolatedAsyncioTestCase):
                     False,
                     "submit",
                     group=next(iter(new.current())),
-                    value="races " + "123"[: len(heat)],
+                    value="races 123",
                 )
             new = await s.change(new, "99", True, "draw")
             new = await s.change(new, "99", True, "publish")
@@ -1091,7 +1257,14 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             )
             new = await s.change(new, "99", True, "complete")
             following = await Store(db).create(event(0), True)
-            self.assertEqual(sum(following.past_fillers.values()), 6)
+            self.assertEqual(
+                sum(following.past_fillers.values()),
+                sum(
+                    len(g["fillers"])
+                    for event in await s.history(11)
+                    for g in event.valid().values()
+                ),
+            )
             await s.change(following, "99", True, "cancel", value="Test")
         finally:
             await db.execute(f"DROP SCHEMA {schema} CASCADE")

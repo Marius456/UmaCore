@@ -37,8 +37,23 @@ BEGIN
       ADD COLUMN is_filler boolean NOT NULL DEFAULT false,
       DROP CONSTRAINT cm_group_members_pkey,
       ADD PRIMARY KEY(event,stage,uid,is_filler),
-      ADD UNIQUE(event,num,uid),
-      ADD CHECK (NOT is_filler OR stage IN ('Q1','Q2','Q3'));
+      ADD UNIQUE(event,num,uid);
+ END IF;
+END $cm$;
+-- Older versions restricted filler assignments to the qualification rounds.
+DO $cm$
+DECLARE old_rule name;
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='cm_group_members'::regclass
+                AND conname='cm_filler_stage') THEN
+    FOR old_rule IN SELECT conname FROM pg_constraint
+        WHERE conrelid='cm_group_members'::regclass AND contype='c'
+        AND pg_get_constraintdef(oid) LIKE '%is_filler%' AND pg_get_constraintdef(oid) LIKE '%Q1%'
+    LOOP
+        EXECUTE format('ALTER TABLE cm_group_members DROP CONSTRAINT %I',old_rule);
+    END LOOP;
+    ALTER TABLE cm_group_members ADD CONSTRAINT cm_filler_stage
+      CHECK (NOT is_filler OR stage IN ('Q1','Q2','Q3') OR stage ~ '^TB[0-9]+$');
  END IF;
 END $cm$;
 CREATE TABLE IF NOT EXISTS cm_rooms (

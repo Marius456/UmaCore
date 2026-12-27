@@ -48,8 +48,11 @@ class Delivery:
                 WHERE state NOT IN ('Completed','Cancelled') ON CONFLICT DO NOTHING""")
         await self.db.execute("""INSERT INTO cm_delivery_queue(event,revision,notice)
             SELECT id,revision,'{}'::jsonb FROM cm_tournaments WHERE
-            state='Registration' AND (snapshot->>'opened')::boolean
-            AND (snapshot->>'deadline')::bigint <= extract(epoch from now()) ON CONFLICT DO NOTHING""")
+            (state='Registration' AND (snapshot->>'opened')::boolean
+            AND (snapshot->>'deadline')::bigint <= extract(epoch from now()))
+            OR (state NOT IN ('Completed','Cancelled')
+                AND (snapshot->>'advance_at')::bigint BETWEEN 1 AND extract(epoch from now()))
+            ON CONFLICT DO NOTHING""")
         rows = await self.db.fetch("""SELECT DISTINCT event FROM cm_delivery_queue
                                   WHERE retry_at<=now()""")
         for row in rows:
@@ -91,15 +94,31 @@ class Delivery:
             if not e.draft:
                 e = await self.store.change(e, e.organizer, True, "draw", automatic=True)
             e = await self.store.change(e, e.organizer, True, "publish", automatic=True)
-        if not e.draft and (
-            (e.ready() and e.stage in ("Q1", "Q2", "Q3"))
-            or (
-                e.stage == "Awaiting tiebreaker"
-                and len(e.tie["remaining"]) <= 3
-                and not any(g["pending"] for g in e.valid().values())
+        if e.stage.startswith("TB"):
+            g = next(iter(e.current().values()))
+            if len(g["users"]) == 2 and not g["approved"] and not g["pending"]:
+                e = await self.store.change(e, e.organizer, True, "fill_tie", automatic=True)
+        tied = e.stage == "Awaiting tiebreaker"
+        legacy_heat = tied and e.draft and len(e.draft["groups"][0]) == 2
+        if (
+            not e.conflict
+            and (not e.draft or legacy_heat)
+            and (
+                (e.stage in ("Q1", "Q2", "Q3") and e.ready())
+                or (
+                    tied
+                    and len(e.tie["remaining"]) <= 3
+                    and not any(g["pending"] for g in e.valid().values())
+                )
             )
         ):
             e = await self.store.change(e, e.organizer, True, "draw", automatic=True)
+        action = e.next_action()
+        if action and not e.paused:
+            if not e.advance_at:
+                e = await self.store.change(e, e.organizer, True, "schedule", automatic=True)
+            elif time() >= e.advance_at:
+                e = await self.store.change(e, e.organizer, True, action, automatic=True)
         channel = self.bot.get_channel(e.channel) or await self.bot.fetch_channel(e.channel)
         if channel.guild.id != e.guild:
             raise Invalid("Wrong server.")
@@ -158,6 +177,7 @@ class Delivery:
                 channel,
                 "summary",
                 "\n".join(lines)[:1900],
+                controls="summary" if e.champion else None,
                 users=[e.champion] if e.champion else [],
             )
         await self.db.execute(
@@ -262,6 +282,8 @@ class Delivery:
             return
         controls = None if g["approved"] or g["pending"] else "group"
         title = f"{clean(e.name)} • {label(g['stage'])} • Group {g['number']}"
+        if g["n"] == 1:
+            title += " · " + ("Championship" if e.tie["origin"] == "Final" else "Qualification")
         starter = await self.put(
             e,
             refs,

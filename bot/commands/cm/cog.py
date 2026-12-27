@@ -68,7 +68,26 @@ PUBLIC = {
     "locked_registration": [("My Status", "status"), ("View Rules", "rules")],
     "board": [("My Group", "group"), ("Standings", "standings"), ("Manage", "manage")],
     "manage_round": [("Manage Tournament", "manage")],
-    "review_round": [("Review Matchmaking", "manage"), ("View Standings", "standings")],
+    "auto_round": [
+        ("View Standings", "standings"),
+        ("Pause Progression", "pause"),
+        ("Start Now", "start"),
+    ],
+    "paused_round": [
+        ("View Standings", "standings"),
+        ("Manage Tournament", "manage"),
+        ("Resume Progression", "resume"),
+    ],
+    "summary": [
+        ("Final Standings", "final"),
+        ("Qualification Standings", "qualification"),
+        ("All-Time Leaderboard", "leaderboard"),
+    ],
+    "complete_round": [
+        ("View Standings", "standings"),
+        ("Pause Progression", "pause"),
+        ("Complete Now", "start"),
+    ],
     "group": [
         ("Add Room IDs", "append"),
         ("Update Room IDs", "rooms"),
@@ -159,6 +178,8 @@ class ChampionsMeeting(commands.Cog):
                 "remove",
                 "seed",
                 "close",
+                "pause",
+                "resume",
                 "deadline",
                 "publish",
                 "approve",
@@ -216,7 +237,12 @@ class ChampionsMeeting(commands.Cog):
         async def launch(i):
             fields = [("Reason", "Required for the audit log")]
             if action in ("correct", "override"):
-                fields.insert(0, ("Result", "7 5 0 or races 123 213 123"))
+                hint = (
+                    "races 123 (include the filler)"
+                    if e.groups[data["group"]]["n"] == 1
+                    else "7 5 0 or races 123 213 123"
+                )
+                fields.insert(0, ("Result", hint))
             await i.response.send_modal(Form(action.title(), fields, submit))
 
         return launch
@@ -232,7 +258,7 @@ class ChampionsMeeting(commands.Cog):
                 i.channel_id,
                 i.message.id,
             )
-            if source in ("manage_round", "review_round"):
+            if source in ("manage_round", "complete_round", "auto_round", "paused_round"):
                 notice = round_notice(e)
                 require(
                     key == f"ready:{len(e.groups)}" and notice and notice[1] == source,
@@ -275,7 +301,28 @@ class ChampionsMeeting(commands.Cog):
             )
         await prompt(i)
 
+    async def summary(self, i, op):
+        await i.response.defer(ephemeral=True, thinking=True)
+        event_id = await self.store.db.fetchval(
+            """SELECT m.event FROM cm_messages m JOIN cm_tournaments t ON t.id=m.event
+               WHERE m.kind='summary' AND t.state='Completed' AND t.guild_id=$1
+               AND m.channel=$2 AND m.message=$3""",
+            i.guild_id,
+            i.channel_id,
+            i.message.id,
+        )
+        if not event_id:
+            return await send(i, "Tournament summary unavailable.")
+        if op == "leaderboard":
+            return await self.show_leaderboard(i)
+        events = await self.store.history(i.guild_id, str(event_id))
+        if events:
+            return await show(i, board(events[0], section=op))
+        await send(i, "Tournament unavailable.")
+
     async def open(self, i, op, source=None):
+        if source == "summary":
+            return await self.summary(i, op)
         room_modal = source == "group" and op in ("rooms", "append")
         if not room_modal and op not in ("submit", "join"):
             await i.response.defer(ephemeral=True, thinking=True)
@@ -329,6 +376,16 @@ class ChampionsMeeting(commands.Cog):
                     )(i)
                 return await self.group_panel(i, e, k)
             require(administrator(i), "Administrator permission required.")
+            if op in ("pause", "resume"):
+                return await self.mutate(i, e, op)
+            if op == "start":
+                action = e.next_action()
+                require(action and e.advance_at and not e.paused, "Countdown no longer active.")
+                if action == "complete":
+                    return await self.confirm(
+                        e, "complete", f"Confirm champion <@{e.selected(True)[0]}>?"
+                    )(i)
+                return await self.mutate(i, e, action)
             await self.dashboard(i, e)
         except Invalid as exc:
             await send(i, str(exc))
@@ -354,6 +411,12 @@ class ChampionsMeeting(commands.Cog):
             )
         await send(i, "\n".join(lines), panel)
 
+    @staticmethod
+    def race_names(e, g):
+        return [
+            ("🔄 " if u in g.get("fillers", []) else "") + e.players[u]["name"] for u in g["users"]
+        ]
+
     async def score_entry(self, i, e, k):
         g = e.groups[k]
         require(not g["pending"], "A submission is awaiting review.")
@@ -363,7 +426,7 @@ class ChampionsMeeting(commands.Cog):
             await self.mutate(j, e, "submit", group=k, value=value)
 
         if g["n"] == 1:
-            return await race_picker(i, [e.players[u]["name"] for u in g["users"]], 1, submit)
+            return await race_picker(i, self.race_names(e, g), 1, submit)
 
         async def popup(j):
             await j.response.send_modal(ScoreForm(e, g, submit))
@@ -388,7 +451,7 @@ class ChampionsMeeting(commands.Cog):
                 await self.mutate(j, e, "submit", group=k, value=value)
 
             async def races(j):
-                await race_picker(j, [e.players[u]["name"] for u in g["users"]], g["n"], submit)
+                await race_picker(j, self.race_names(e, g), g["n"], submit)
 
             async def summary(j):
                 await j.response.send_modal(
@@ -434,6 +497,10 @@ class ChampionsMeeting(commands.Cog):
         v.button(
             "Next deadline", self.form(e, "deadline", "Next round deadline", "2027-01-21T19:00Z")
         )
+        v.button(
+            "Resume Progression" if e.paused else "Pause Progression",
+            partial(self.mutate, e=e, action="resume" if e.paused else "pause"),
+        )
         lines = progress(e)
         if e.next_deadline:
             lines.append(f"Next publication deadline <t:{e.next_deadline}:F>")
@@ -447,10 +514,13 @@ class ChampionsMeeting(commands.Cog):
             async def heat(j, value):
                 await self.mutate(j, e, "draw", value=value)
 
-            v.member("Arrange heat • select two or three trainers", heat, minimum=2, maximum=3)
+            v.member("Arrange heat • select three trainers", heat, minimum=3, maximum=3)
         elif e.stage == "Final" and e.ready() and e.selected(True):
-            v.button("Complete", self.confirm(e, "complete", f"Champion <@{e.selected(True)[0]}>"))
-        else:
+            v.button(
+                "Complete" if e.paused else "Complete Now",
+                self.confirm(e, "complete", f"Champion <@{e.selected(True)[0]}>"),
+            )
+        elif not e.advance_at:
             can_draw = (
                 e.ready()
                 or e.stage == "Awaiting tiebreaker"
@@ -468,7 +538,10 @@ class ChampionsMeeting(commands.Cog):
                     lines.append("Use Participants → Close registration before Round 2.")
                 else:
                     lines.append("Resolve unassigned trainers and finish remaining groups.")
-        if e.draft:
+        if e.draft and e.advance_at:
+            v.button("Start Now", partial(self.mutate, e=e, action="publish"))
+            v.button("Matchmaking Details", partial(self.matchmaking_details, e=e))
+        elif e.draft:
             lines.extend(draft_lines(e))
             if len(e.draft["groups"]) > 1:
 
@@ -484,6 +557,11 @@ class ChampionsMeeting(commands.Cog):
         lines.extend(f"#{k} · Group {g['number']} · {status(g)}" for k, g in e.current().items())
         v.button("Cancel CM", self.exceptional(e, "cancel"), danger=True)
         await show(i, lines, v)
+
+    async def matchmaking_details(self, i, e):
+        if not administrator(i) or i.guild_id != e.guild:
+            return await send(i, "Administrator permission required.")
+        await show(i, draft_lines(e))
 
     async def roster(self, i, e):
         v = Panel()
@@ -541,6 +619,7 @@ class ChampionsMeeting(commands.Cog):
                 v.button("Reject", self.form(e, "reject", "Feedback", "Explain the issue", group=k))
             elif g["approved"] and (
                 k in e.current()
+                or e.can_correct_heat(g)
                 or (g["stage"].startswith("Q") and not e.tie)
                 or (e.stage == "Awaiting tiebreaker" and g["stage"] == e.tie["origin"])
             ):
@@ -548,7 +627,7 @@ class ChampionsMeeting(commands.Cog):
             elif k in e.current():
                 v.button("Coordinate", partial(self.group_panel, e=e, k=k))
                 v.button("Override score", self.exceptional(e, "override", group=k), danger=True)
-                if g.get("fillers"):
+                if g.get("fillers") and (g["n"] != 1 or e.tie["origin"] == "Q3"):
 
                     async def refill(q, member):
                         async def target(m, new):
@@ -657,6 +736,9 @@ class ChampionsMeeting(commands.Cog):
     @cm.command(name="leaderboard", description="All-time CM leaderboard for this server")
     async def leaderboard(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.show_leaderboard(interaction)
+
+    async def show_leaderboard(self, interaction):
         stats = statistics(await self.store.history(interaction.guild_id))
         values = {
             u: tuple(s[k] for k in ("titles", "podiums", "finals", "qualification"))

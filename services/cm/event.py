@@ -23,10 +23,15 @@ BASE_RULES = (
     "• Coordinate with your group and create rooms in game. Sharing room IDs is optional. "
     "One group member submits the results. Valid scores count immediately."
 )
-RULES = BASE_RULES + (
+PREVIOUS_RULES = BASE_RULES + (
     "\n• Uneven field? You may race twice. Use the same three Umas in both groups. "
     "Only your scoring group counts, in either race order. Fillers race to win."
 )
+RULES = PREVIOUS_RULES + (
+    "\n• For two-way ties, a third trainer fills the race. Only the contenders’ order counts."
+    "\n• Automatic progression gives you five minutes to report mistakes before the next stage."
+)
+ADVANCE_DELAY = 300
 END = ("Completed", "Cancelled")
 ADMIN = {
     "add",
@@ -46,6 +51,10 @@ ADMIN = {
     "reopen",
     "deadline",
     "refill",
+    "pause",
+    "resume",
+    "schedule",
+    "fill_tie",
 }
 
 
@@ -72,10 +81,15 @@ class Event:
     conflict: bool = False
     next_deadline: int = 0
     champion: str = ""
+    paused: bool = False
+    advance_at: int = 0
+    created_at: int = 0
+    completed_at: int = 0
 
     def __post_init__(self):
         # Refresh the built-in rules on active snapshots created before automatic scoring.
         if self.stage not in END and self.rules in (
+            PREVIOUS_RULES,
             BASE_RULES,
             BASE_RULES.replace(
                 "One group member submits the results. Valid scores count immediately.",
@@ -149,6 +163,46 @@ class Event:
             and not self.conflict
             and not any(g["pending"] for g in self.valid().values())
         )
+
+    def next_action(self):
+        """Return the only safe automatic transition, independent of the clock."""
+        if self.conflict or self.opened or any(g["pending"] for g in self.valid().values()):
+            return None
+        if self.stage == "Awaiting tiebreaker":
+            if len(self.tie["remaining"]) <= 3 and self.draft.get("stage", "").startswith("TB"):
+                return "publish"
+        elif self.stage in QUAL and self.ready() and self.draft and self.draft["stage"] != "Q1":
+            return "publish"
+        elif self.stage == "Final" and self.ready() and self.selected(True):
+            return "complete"
+        return None
+
+    def sync_timer(self):
+        if self.paused or not self.next_action():
+            self.advance_at = 0
+        elif not self.advance_at:
+            self.advance_at = int(time()) + ADVANCE_DELAY
+
+    def tiebreak_filler(self, contenders):
+        if self.tie["origin"] == "Final":
+            eligible = set(self.table(True)[1]) - set(contenders)
+        else:
+            eligible = set(self.active) - set(self.tie["tied"])
+        require(eligible, "No eligible filler outside the tie. Choose a three-trainer heat.")
+        duties = Counter(u for g in self.valid().values() for u in g.get("fillers", []))
+        points = self.table()[1]
+        previous = self.opponents()
+
+        def priority(u):
+            return (
+                duties[u],
+                abs(points[u] - points[contenders[0]]),
+                sum(previous[tuple(sorted((u, v)))] for v in contenders),
+                self.past_fillers.get(u, 0),
+                u,
+            )
+
+        return min(eligible, key=priority)
 
     def opponents(self):
         return Counter(
@@ -227,12 +281,15 @@ class Event:
         if not self.ready():
             return
         if self.stage.startswith("TB"):
-            order = next(iter(self.current().values()))["approved"]["orders"][0]
+            g = next(iter(self.current().values()))
+            order = [u for u in g["approved"]["orders"][0] if u not in g.get("fillers", [])]
             remaining = self.tie["remaining"]
             if len(remaining) > 3:
                 remaining.remove(order[-1])
-                self.stage = "Awaiting tiebreaker"
-                return
+                if len(remaining) > self.tie["seats"]:
+                    self.stage = "Awaiting tiebreaker"
+                    return
+                order = remaining
             self.decisions[self.tie["key"]] = dict(self.tie, winners=order[: self.tie["seats"]])
             self.stage = self.tie["origin"]
             self.tie = {}
@@ -267,7 +324,9 @@ class Event:
                 "Choose two or three eligible heat members.",
             )
             stage = "TB" + str(1 + sum(g["stage"].startswith("TB") for g in self.groups.values()))
-            groups, mode = [heat], "tiebreaker"
+            if len(heat) == 2:
+                fillers = [self.tiebreak_filler(heat)]
+            groups, mode = [list(heat) + fillers], "tiebreaker"
         elif self.stage == "Registration" or (self.stage == "Q1" and self.waiting()):
             stage, groups, mode = "Q1", seeded(self.waiting(), self.history), "seeded"
         else:
@@ -300,7 +359,7 @@ class Event:
         require(
             not fillers
             or (
-                stage in QUAL
+                (stage in QUAL or (stage.startswith("TB") and len(fillers) == 1))
                 and len(fillers) in (1, 2)
                 and groups[-1][-len(fillers) :] == fillers
                 and len(set(fillers)) == len(fillers)
@@ -314,8 +373,7 @@ class Event:
             len(set(flat)) == len(flat) and set(flat) <= set(self.active),
             "Duplicate or inactive trainer.",
         )
-        if not stage.startswith("TB"):
-            require(all(len(group) == 3 for group in groups), "Groups must have three trainers.")
+        require(all(len(group) == 3 for group in groups), "Groups must have three trainers.")
         if stage == "Q1":
             waiting = set(self.waiting())
             used = {u for g in self.valid("Q1").values() for u in g.get("fillers", [])}
@@ -337,7 +395,19 @@ class Event:
         elif stage == "Final":
             require(self.ready() and set(flat) == set(self.selected(False)), "Cutoff changed.")
         else:
-            require(self.tie and set(flat) <= set(self.tie["remaining"]), "Tie changed.")
+            require(
+                self.stage == "Awaiting tiebreaker"
+                and self.tie
+                and len(groups) == 1
+                and set(flat) <= set(self.tie["remaining"])
+                and not self.conflict
+                and not any(g["pending"] for g in self.valid().values()),
+                "Tie changed.",
+            )
+            if len(self.tie["remaining"]) <= 3:
+                require(set(flat) == set(self.tie["remaining"]), "All contenders must race.")
+            if fillers:
+                require(fillers == [self.tiebreak_filler(flat)], "Invalid tiebreaker filler.")
         self.stage = stage
         for index, users in enumerate(groups):
             key = str(len(self.groups) + 1)
@@ -354,15 +424,52 @@ class Event:
                 pending=None,
                 feedback="",
             )
+            if stage.startswith("TB"):
+                self.groups[key]["contest"] = dict(self.tie, remaining=self.tie["remaining"][:])
         self.next_deadline = 0
         self.draft = {}
+        self.advance_at = 0
 
     def apply(self, action, actor, admin=False, **data):
         require(self.stage not in END, "Tournament closed.")
         require(action not in ADMIN or admin, "Administrator permission required.")
         user = data.get("user", actor)
         value = data.get("value", "").strip()
-        if action in ("join", "add", "leave", "remove", "seed"):
+        if (
+            data.get("automatic")
+            and action in ("publish", "complete")
+            and self.draft.get("stage") != "Q1"
+        ):
+            require(
+                not self.paused
+                and self.advance_at
+                and time() >= self.advance_at
+                and self.next_action() == action,
+                "Automatic progression is not due.",
+            )
+        if action in ("pause", "resume"):
+            require(self.paused == (action == "resume"), "Progression status changed.")
+            self.paused = action == "pause"
+        elif action == "schedule":
+            require(
+                not self.paused and self.next_action() and not self.advance_at,
+                "No countdown needed.",
+            )
+        elif action == "fill_tie":
+            # Upgrade an unfinished two-person heat published by an older bot.
+            require(self.stage.startswith("TB"), "No active tiebreaker.")
+            g = next(iter(self.current().values()))
+            require(
+                len(g["users"]) == 2 and not g["approved"] and not g["pending"], "Heat changed."
+            )
+            filler = self.tiebreak_filler(g["users"])
+            g.update(
+                users=g["users"] + [filler],
+                fillers=[filler],
+                notified=False,
+                contest=dict(self.tie, remaining=self.tie["remaining"][:]),
+            )
+        elif action in ("join", "add", "leave", "remove", "seed"):
             require(self.opened, "Registration is permanently locked.")
             require(admin or user == actor, "Only manage your own registration.")
             # A join can win the row lock just before the deadline worker. Draw
@@ -428,6 +535,7 @@ class Event:
             )
             self.champion = self.selected(True)[0]
             self.stage = "Completed"
+            self.completed_at = int(time())
         elif action == "cancel":
             require(value, "Give a cancellation reason.")
             self.stage, self.opened, self.draft = "Cancelled", False, {}
@@ -441,6 +549,16 @@ class Event:
             self.group_action(action, actor, admin, data, value)
         if action in ("submit", "approve", "reject", "override", "close", "reopen"):
             self.reconcile()
+        self.sync_timer()
+
+    def can_correct_heat(self, g):
+        contest = g.get("contest")
+        if not contest or g is not self.groups.get(str(len(self.groups))) or self.stage in END:
+            return False
+        if self.stage not in ("Awaiting tiebreaker", contest["origin"]):
+            return False
+        _, tied, seats = self.cutoff(contest["origin"] == "Final")
+        return tied == contest["tied"] and seats == contest["seats"]
 
     def group_action(self, action, actor, admin, data, value):
         g = self.valid().get(data.get("group"))
@@ -451,7 +569,8 @@ class Event:
                 and action in ("correct", "approve", "reject")
                 and g["approved"]
                 and (
-                    (g["stage"] in QUAL and not self.tie)
+                    self.can_correct_heat(g)
+                    or (g["stage"] in QUAL and not self.tie)
                     or (self.stage == "Awaiting tiebreaker" and g["stage"] == self.tie["origin"])
                 ),
                 "Group closed.",
@@ -464,6 +583,8 @@ class Event:
                 "Choose an unscored filler slot and provide a reason.",
             )
             assigned = {u for h in self.current().values() for u in h["users"]}
+            if self.stage.startswith("TB") and self.tie["origin"] == "Q3":
+                assigned = set(self.active) - set(self.tie["tied"])
             used = {u for h in self.current().values() for u in h.get("fillers", [])}
             require(
                 new in assigned - used - set(g["users"]),
@@ -516,5 +637,10 @@ class Event:
 
     def approve(self, g):
         require(g["pending"], "No pending result.")
+        if g["approved"] and self.can_correct_heat(g):
+            contest = g["contest"]
+            self.tie = dict(contest, remaining=contest["remaining"][:])
+            self.decisions.pop(self.tie["key"], None)
+            self.stage = g["stage"]
         g.update(approved=g["pending"], pending=None)
         self.draft = {}

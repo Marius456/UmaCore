@@ -60,6 +60,7 @@ class Store:
                 e.guild,
             )
             e.past_fillers = {str(r["uid"]): r["duties"] for r in duties}
+            e.created_at = int(time())
             inserted = await c.fetchval(
                 """INSERT INTO cm_tournaments
                 (id,guild_id,state,revision,snapshot) VALUES($1,$2,$3,0,$4)
@@ -104,6 +105,7 @@ class Store:
                 )
             if action == "draw":
                 state.draft = draft.draft
+                state.sync_timer()
             else:
                 state.apply(action, actor, admin, **data)
             state.rev += 1

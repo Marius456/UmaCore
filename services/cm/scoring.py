@@ -28,8 +28,7 @@ POSSIBLE = {n: outcomes(n) for n in (3, 5)}
 def score(players, n, raw):
     """Use one-based group slots for finishes, never parse trainer names."""
     require(
-        len(set(players)) == len(players) == 3
-        or (n == 1 and len(set(players)) == len(players) == 2),
+        len(set(players)) == len(players) == 3,
         "Invalid group.",
     )
     parts = raw.lower().replace(",", " ").replace("/", " ").split()
@@ -53,7 +52,7 @@ def score(players, n, raw):
         ]
         points = [3 * c[0] + c[1] if n != 1 else 0 for c in counts]
     else:
-        require(n != 1, "Enter a tiebreak finish, e.g. races 21.")
+        require(n != 1, "Enter a tiebreak finish, e.g. races 213.")
         numbers = tuple(map(int, parts))
         if mode == "counts":
             counts = tuple(numbers[i : i + 3] for i in range(0, len(numbers), 3))

@@ -44,6 +44,15 @@ def registration_notice(e):
     )
 
 
+def countdown(e):
+    if e.paused:
+        return "⏸ Automatic progression paused. An administrator can resume from /cm manage."
+    if e.advance_at:
+        target = label(e.draft["stage"]) if e.draft else "Tournament completion"
+        return f"⏱ {target} <t:{e.advance_at}:R> · <t:{e.advance_at}:T>"
+    return "Automatic progression enabled."
+
+
 def round_notice(e):
     """Return announcement text and the persistent controls for this batch."""
     tied = e.stage == "Awaiting tiebreaker"
@@ -73,6 +82,15 @@ def round_notice(e):
         lines.append("⚠️ Qualification changed. Review the finalists before continuing.")
     elif pending:
         lines.append("Review the pending corrections in **Groups & results**.")
+    elif e.next_action():
+        if tied:
+            lines.append(f"⚖️ {len(e.tie['remaining'])} contenders for {e.tie['seats']} place(s).")
+        elif e.draft:
+            lines.append(f"✅ {label(e.draft['stage'])} matchmaking prepared")
+        else:
+            lines.append(f"Provisional champion · <@{e.selected(True)[0]}>")
+        lines.append(countdown(e))
+        controls = "paused_round" if e.paused else ("auto_round" if e.draft else "complete_round")
     elif tied:
         seats = e.tie["seats"]
         lines.append(
@@ -97,22 +115,13 @@ def round_notice(e):
             )
             lines.append("Close registration to assign fillers automatically.")
         elif waiting:
-            lines.append(
-                "Waiting for the remaining Round 1 assignments."
-            )
+            lines.append("Waiting for the remaining Round 1 assignments.")
         else:
             lines.append("Close registration under **Participants** when you're ready for Round 2.")
-    elif e.draft:
-        target = e.draft["stage"]
-        next_round = f"Round {target[1:]}" if target in QUAL else label(target)
-        lines.extend(
-            [f"✅ {next_round} matchmaking prepared", "", "Review and publish the next round."]
-        )
-        controls = "review_round"
     elif e.stage == "Final":
-        lines.append("Confirm the champion and complete the tournament.")
+        lines.append("Checking final results.")
     else:
-        lines.append("Prepare the next draw from the dashboard.")
+        lines.append("Preparing the next draw.")
     return "\n".join(lines), controls
 
 
@@ -128,6 +137,8 @@ def progress(e):
         f"Groups {counts['Completed']}/{len(groups)} · Review {counts['Awaiting approval']} · "
         f"Racing {counts['Racing']}",
     ]
+    if e.stage not in ("Completed", "Cancelled"):
+        lines.append(countdown(e))
     if e.opened:
         lines.append(registration_notice(e))
     elif e.waiting():
@@ -141,11 +152,21 @@ def progress(e):
     return lines
 
 
-def board(e, *, summary=False):
+def board(e, *, summary=False, section=None):
     lines = progress(e)
+    if summary and e.champion:
+        races = sum(g["n"] for g in e.valid().values())
+        lines = [
+            f"🏆 **{clean(e.name)} — Tournament Complete**",
+            f"Champion · <@{e.champion}>",
+            f"{len(e.active)} trainers · {races} races including tiebreakers",
+        ]
+        if e.created_at and e.completed_at:
+            minutes = max(0, (e.completed_at - e.created_at) // 60)
+            lines.append(f"Duration · {minutes // 60}h {minutes % 60}m")
     tags = e.guarantees()
     for final in (False, True):
-        if summary and not final:
+        if (summary and not final) or (section is not None and final != (section == "final")):
             continue
         rows, totals = e.table(final)
         if not rows:
@@ -198,7 +219,20 @@ def result_lines(e, g, result):
         if duplicates[name.casefold()] > 1:
             names[u] += f" <@{u}>"
     if g["n"] == 1:
-        return [f"**#{rank}** · {names[u]}" for rank, u in enumerate(result["orders"][0], 1)]
+        order = result["orders"][0]
+        contenders = [u for u in order if u not in g.get("fillers", [])]
+        lines = [
+            f"**#{rank}** · {names[u]}" + (" · 🔄 Filler" if u not in contenders else "")
+            for rank, u in enumerate(order, 1)
+        ]
+        contest = g.get("contest", {})
+        if len(contest.get("remaining", [])) > 3:
+            lines.append(f"Eliminated · {names[contenders[-1]]}")
+        else:
+            lines.append(
+                "Advancing · " + ", ".join(names[u] for u in contenders[: contest.get("seats", 1)])
+            )
+        return lines
 
     lines = []
     for rank, u in ranked(result["points"]):
@@ -247,7 +281,20 @@ def coordination(e, k, *, review=False):
             lines.extend(result_lines(e, g, g["pending"]))
     if review and (g["approved"] or g["pending"]):
         lines.append("Submission slots · " + slots)
-    if g.get("fillers"):
+    if g["n"] == 1:
+        contest = g.get("contest", {})
+        if not g["approved"]:
+            if len(contest.get("remaining", [])) > 3:
+                lines.append("Last contender is eliminated.")
+            elif contest.get("origin") == "Final":
+                lines.append("The first contender wins the championship.")
+            else:
+                lines.append(f"Final places available · {contest.get('seats', 1)}")
+        if g.get("fillers"):
+            lines.append(
+                "🔄 Include all three finishes. Only the contenders’ order decides the tie."
+            )
+    elif g.get("fillers"):
         lines.append(
             "🔄 Filler scores do not count toward qualification. Use the same team in both groups."
         )
