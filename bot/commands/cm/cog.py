@@ -253,7 +253,7 @@ class ChampionsMeeting(commands.Cog):
         if source:
             key = await self.store.db.fetchval(
                 """SELECT kind FROM cm_messages
-                WHERE event=$1 AND channel=$2 AND message=$3""",
+                WHERE event=$1 AND channel=$2 AND message=$3\n                AND kind NOT LIKE 'announce:%'""",
                 UUID(e.id),
                 i.channel_id,
                 i.message.id,

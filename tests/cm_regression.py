@@ -989,64 +989,59 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
         submit.assert_awaited_once_with(i, "races 231")
         cog.cog_unload()
 
-    async def test_threads_notifications_and_fallback(self):
-        bot = MagicMock()
-        bot.get_channel.return_value = None
-        cog = ChampionsMeeting(bot)
-        delivery = cog.delivery
-        delivery.db = AsyncMock()
-        channel = MagicMock(id=42)
-        thread = MagicMock(id=88, archived=False)
-        thread.send = AsyncMock(return_value=MagicMock(id=555))
-        starter = MagicMock(id=88, create_thread=AsyncMock(return_value=thread))
-        channel.send = AsyncMock(return_value=starter)
-        e = event(3)
-        draw(e)
-        refs = {}
-        await delivery.group(e, refs, channel, "1", e.groups["1"])
-        self.assertEqual(refs["group:1"]["thread"], 88)
-        self.assertEqual(set(refs), {"group:1"})
-        self.assertEqual(refs["group:1"]["channel"], 42)
-        self.assertEqual(refs["group:1"]["message"], 88)
-        channel.send.assert_awaited_once()
-        thread.send.assert_not_awaited()
-        self.assertIn(
-            "Submit Results", [b.label for b in channel.send.call_args.kwargs["view"].children]
-        )
-        self.assertEqual(channel.send.call_args.args[0], coordination(e, "1"))
-        self.assertEqual(
-            [x.id for x in channel.send.call_args.kwargs["allowed_mentions"].users], [1, 2, 3]
-        )
-        bot.get_channel.return_value = thread
-        thread.edit = AsyncMock()
-        thread.fetch_message = AsyncMock(return_value=MagicMock(edit=AsyncMock()))
-        channel.fetch_message = AsyncMock(return_value=MagicMock(edit=AsyncMock(), id=88))
-        e.apply("rooms", "1", group="1", value="001 002")
-        await delivery.group(e, refs, channel, "1", e.groups["1"])
-        update = channel.fetch_message.return_value.edit.call_args.kwargs
-        self.assertIn("001", update["content"])
-        self.assertEqual(update["allowed_mentions"].users, [])
-        channel.send.assert_awaited_once()
-        thread.send.assert_not_awaited()
-        finish(e)
-        await delivery.group(e, refs, channel, "1", e.groups["1"])
-        edit = channel.fetch_message.return_value.edit.call_args.kwargs
-        self.assertIsNone(edit["view"])
-        self.assertIn("Group results", edit["content"])
-        admin(e, "cancel", value="Test")
-        await delivery.group(e, refs, channel, "1", e.groups["1"])
-        thread.edit.assert_awaited_once_with(archived=True)
-        e = event(3)
-        draw(e)
-        bot.get_channel.return_value = None
-        bot.fetch_channel = AsyncMock(side_effect=discord.NotFound(MagicMock(), "gone"))
-        starter.create_thread.side_effect = discord.Forbidden(MagicMock(), "denied")
-        channel.fetch_message = AsyncMock(side_effect=discord.NotFound(MagicMock(), "gone"))
-        await delivery.group(e, refs, channel, "1", e.groups["1"])
-        self.assertEqual(refs["group:1"]["channel"], 42)
-        self.assertIsNone(refs["group:1"]["thread"])
-        self.assertEqual(channel.send.await_count, 2)
-        self.assertEqual(channel.send.call_args.kwargs["allowed_mentions"].users, [])
+    async def test_thread_card_and_existing_starter_recovery(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                bot = MagicMock()
+                worker = ChampionsMeeting(bot).delivery
+                worker.db = AsyncMock()
+                e = event(3)
+                draw(e)
+                card = MagicMock(id=99, edit=AsyncMock())
+                thread = MagicMock(
+                    id=88,
+                    archived=False,
+                    send=AsyncMock(return_value=card),
+                    fetch_message=AsyncMock(return_value=card),
+                    edit=AsyncMock(),
+                )
+                starter = MagicMock(
+                    id=88, create_thread=AsyncMock(return_value=thread), edit=AsyncMock()
+                )
+                channel = MagicMock(
+                    id=42,
+                    send=AsyncMock(return_value=starter),
+                    fetch_message=AsyncMock(return_value=starter),
+                )
+                refs = {}
+                bot.get_channel.return_value = thread if existing else None
+                if existing:
+                    refs["group:1"] = dict(
+                        channel=42, message=88, thread=88, content="group|old card"
+                    )
+                await worker.group(e, refs, channel, "1", e.groups["1"])
+                if existing:
+                    channel.send.assert_not_awaited()
+                    self.assertIn("Opening thread", starter.edit.call_args.kwargs["content"])
+                    self.assertIsNone(starter.edit.call_args.kwargs["view"])
+                else:
+                    channel.send.assert_awaited_once()
+                    self.assertIn("Opening thread", channel.send.call_args.args[0])
+                    self.assertIsNone(channel.send.call_args.kwargs["view"])
+                thread.send.assert_awaited_once()
+                self.assertEqual(refs["group:1"]["channel"], thread.id)
+                self.assertEqual(refs["group:1"]["thread"], thread.id)
+                self.assertTrue(thread.send.call_args.kwargs["view"].is_persistent())
+                self.assertEqual(thread.send.call_args.kwargs["allowed_mentions"].users, [])
+                bot.get_channel.return_value = thread
+                finish(e)
+                await worker.group(e, refs, channel, "1", e.groups["1"])
+                self.assertIn("Group results", card.edit.call_args.kwargs["content"])
+                self.assertIsNone(card.edit.call_args.kwargs["view"])
+                thread.send.assert_awaited_once()
+                admin(e, "cancel", value="Test")
+                await worker.group(e, refs, channel, "1", e.groups["1"])
+                thread.edit.assert_awaited_once_with(archived=True)
 
     async def test_only_one_card_without_threads(self):
         bot = MagicMock()
@@ -1062,65 +1057,21 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
             create_thread=AsyncMock(side_effect=discord.Forbidden(MagicMock(), "denied")),
         )
         channel = MagicMock(
-            id=42, send=AsyncMock(return_value=card), fetch_message=AsyncMock(return_value=card)
+            id=42,
+            send=AsyncMock(return_value=card),
+            fetch_message=AsyncMock(return_value=card),
         )
         await worker.group(e, refs, channel, "1", e.groups["1"])
         self.assertEqual(
             [u.id for u in channel.send.call_args.kwargs["allowed_mentions"].users], [1, 2, 3]
         )
-        self.assertTrue(channel.send.call_args.kwargs["view"].is_persistent())
+        self.assertTrue(card.edit.call_args.kwargs["view"].is_persistent())
+        worker.check = False
         await worker.group(e, refs, channel, "1", e.groups["1"])
         channel.send.assert_awaited_once()
         self.assertEqual(set(refs), {"group:1"})
+        self.assertEqual(refs["group:1"]["channel"], channel.id)
         self.assertEqual(card.edit.call_args.kwargs["allowed_mentions"].users, [])
-
-    async def test_legacy_group_card_consolidation(self):
-        for threaded, authored in ((False, True), (True, True), (False, False)):
-            with self.subTest(threaded=threaded, authored=authored):
-                bot = MagicMock()
-                bot.user.id = 111
-                worker = ChampionsMeeting(bot).delivery
-                worker.db = AsyncMock()
-                e = event(3)
-                draw(e)
-                thread = MagicMock(id=88, archived=False, send=AsyncMock())
-                bot.get_channel.return_value = thread if threaded else None
-                starter = MagicMock(
-                    id=88, content="old starter", edit=AsyncMock(), delete=AsyncMock()
-                )
-                card = MagicMock(
-                    id=99,
-                    content="old card",
-                    edit=AsyncMock(),
-                    delete=AsyncMock(),
-                    create_thread=AsyncMock(side_effect=discord.Forbidden(MagicMock(), "denied")),
-                )
-                keep, obsolete = (starter, card) if threaded else (card, starter)
-                obsolete.author.id = 111 if authored else 222
-                channel = MagicMock(
-                    id=42,
-                    send=AsyncMock(),
-                    fetch_message=AsyncMock(side_effect={88: starter, 99: card}.__getitem__),
-                )
-                thread.fetch_message = AsyncMock(return_value=card)
-                refs = {
-                    "announce:1": dict(channel=42, message=88, content="|old starter", thread=None),
-                    "group:1": dict(
-                        channel=88 if threaded else 42,
-                        message=99,
-                        content="group|old card",
-                        thread=88 if threaded else None,
-                    ),
-                }
-                await worker.group(e, refs, channel, "1", e.groups["1"])
-                channel.send.assert_not_awaited()
-                thread.send.assert_not_awaited()
-                self.assertEqual(set(refs), {"group:1"})
-                self.assertEqual(refs["group:1"]["message"], keep.id)
-                self.assertEqual(refs["group:1"]["channel"], 42)
-                self.assertTrue(keep.edit.call_args.kwargs["view"].is_persistent())
-                self.assertEqual(obsolete.delete.await_count, int(authored))
-                keep.delete.assert_not_awaited()
 
 
 @unittest.skipUnless(
@@ -1205,7 +1156,8 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             e = await s.change(e, entrant, False, "rooms", group="2", value="002 003")
             e = await s.change(e, entrant, False, "submit", group="2", value="races 123 213 123")
             channel = MagicMock(id=22, guild=SimpleNamespace(id=11))
-            channel.send = AsyncMock(return_value=MagicMock(id=111))
+            channel.send = AsyncMock(return_value=MagicMock(id=111, edit=AsyncMock()))
+            channel.fetch_message = AsyncMock(return_value=channel.send.return_value)
             channel.send.return_value.create_thread = AsyncMock(
                 side_effect=discord.Forbidden(MagicMock(), "denied")
             )

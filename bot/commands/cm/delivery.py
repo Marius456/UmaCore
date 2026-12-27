@@ -312,31 +312,32 @@ class Delivery:
                 except discord.Forbidden:
                     log.warning("Cannot archive CM thread %s", thread.id)
             return
-        # Older deployments kept a separate announcement and control card.
-        # Keep the thread starter if there is a thread, otherwise keep the card.
-        legacy_key = "announce:" + k
-        legacy = refs.get(legacy_key)
-        obsolete = legacy
-        if legacy and old.get("channel") != channel.id:
-            obsolete = old
-            refs[key] = dict(legacy, content=None, thread=old.get("thread"))
+        announcement = "announce:" + k
+        if announcement not in refs and old.get("channel") == channel.id:
+            refs[announcement] = old
 
         controls = None if g["approved"] or g["pending"] else "group"
-        starter = await self.put(
-            e,
-            refs,
-            channel,
-            key,
-            coordination(e, k),
-            controls,
-            users=g["users"] if controls and not old and not legacy else (),
-            thread=old.get("thread"),
+        text = coordination(e, k)
+        intro = f"Opening thread for **Group {g['number']}** · " + " ".join(
+            trainer_mention(g, u) for u in g["users"]
         )
-        if legacy:
-            await self.retire_duplicate(e, refs, legacy_key, obsolete, starter.id, channel, thread)
-
-        # The channel card owns the buttons. The optional thread is for discussion.
-        if not thread and controls and (not old or old.get("thread") or self.check):
+        if thread:
+            if thread.archived and controls:
+                try:
+                    await thread.edit(archived=False)
+                except discord.HTTPException:
+                    thread = None
+        elif controls and (not old or old.get("thread") or self.check):
+            existing_card = old.get("channel") == channel.id
+            starter = await self.put(
+                e,
+                refs,
+                channel,
+                announcement,
+                text if existing_card else intro,
+                controls if existing_card else None,
+                users=g["users"] if not old and announcement not in refs else (),
+            )
             title = f"{clean(e.name)} • {label(g['stage'])} • Group {g['number']}"
             if g["n"] == 1:
                 title += " · " + ("Championship" if e.tie["origin"] == "Final" else "Qualification")
@@ -346,39 +347,25 @@ class Delivery:
                     thread = await starter.create_thread(name=title[:100])
             except (discord.HTTPException, AttributeError):
                 thread = None
-        thread_id = thread.id if thread else None
-        if thread_id != refs[key]["thread"]:
-            await self.db.execute(
-                "UPDATE cm_messages SET thread=$3 WHERE event=$1 AND kind=$2 AND message=$4",
-                UUID(e.id),
-                key,
-                thread_id,
-                starter.id,
-            )
-            refs[key]["thread"] = thread_id
-        if thread and controls and thread.archived:
-            try:
-                await thread.edit(archived=False)
-            except discord.HTTPException:
-                return None
-        return thread
 
-    async def retire_duplicate(self, e, refs, key, obsolete, keep, channel, thread):
-        """Remove only an unchanged bot-authored duplicate from the old two-post layout."""
-        if obsolete and obsolete["message"] != keep:
-            dest = channel if obsolete["channel"] == channel.id else thread
-            if dest and dest.id == obsolete["channel"]:
-                try:
-                    message = await dest.fetch_message(obsolete["message"])
-                    original = (obsolete.get("content") or "").partition("|")[2]
-                    if (
-                        message.author.id == self.bot.user.id
-                        and message.content == original.strip()
-                    ):
-                        await message.delete()
-                except discord.NotFound:
-                    pass
-                except discord.Forbidden:
-                    log.warning("Cannot retire old CM message %s", obsolete["message"])
-        await self.db.execute("DELETE FROM cm_messages WHERE event=$1 AND kind=$2", UUID(e.id), key)
-        refs.pop(key, None)
+        if thread:
+            try:
+                if announcement in refs:
+                    await self.put(e, refs, channel, announcement, intro)
+                await self.put(e, refs, thread, key, text, controls, thread=thread.id)
+            except (discord.Forbidden, discord.NotFound):
+                pass
+            else:
+                return thread
+
+        # Reuse the starter for the fallback so the channel still has just one card.
+        if announcement in refs:
+            refs[key] = refs[announcement]
+        await self.put(
+            e, refs, channel, key, text, controls, users=g["users"] if key not in refs else ()
+        )
+        if announcement in refs:
+            await self.db.execute(
+                "DELETE FROM cm_messages WHERE event=$1 AND kind=$2", UUID(e.id), announcement
+            )
+            refs.pop(announcement)
