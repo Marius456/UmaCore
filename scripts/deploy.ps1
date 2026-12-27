@@ -37,7 +37,9 @@ Write-Host "Deploying origin/$Branch to $destination..."
 # Stream the checked-in Bash script to the server so the deployment logic does
 # not depend on which revision is currently checked out there.
 $remoteScript = (Get-Content -LiteralPath $remoteScriptPath -Raw) -replace "`r`n", "`n"
-$remoteScript | & ssh @sshArguments
+# PowerShell appends CRLF to native pipeline input on Windows. End with a
+# comment so Bash ignores the extra CR and preserves the last command's status.
+"$remoteScript`n# End of deployment script" | & ssh @sshArguments
 $sshExitCode = $LASTEXITCODE
 
 if ($sshExitCode -ne 0) {

@@ -1,12 +1,53 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 
 class DeploymentStateTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell native pipeline")
+    def test_powershell_transfer_preserves_bash_exit_status(self):
+        bash = Path("C:/Program Files/Git/bin/bash.exe")
+        if not bash.exists():
+            self.skipTest("Git Bash is required for deployment checks")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copy("scripts/deploy.ps1", root)
+            (root / "key").touch()
+            # Git Bash can tolerate a standalone CR that Linux Bash treats as a command.
+            (root / "ssh.cmd").write_text(f'@"{sys.executable}" fake_ssh.py %*\n')
+            (root / "fake_ssh.py").write_text(
+                "import subprocess, sys\n"
+                "data = sys.stdin.buffer.read()\n"
+                "assert b'\\r' not in data.split(b'\\n'), repr(data)\n"
+                f"cmd = ['{bash.as_posix()}', '-c', ' '.join(sys.argv[5:])]\n"
+                "sys.exit(subprocess.run(cmd, input=data).returncode)\n"
+            )
+            env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"])
+            for shell in ("powershell", "pwsh"):
+                if not shutil.which(shell):
+                    continue
+                for code in (0, 17):
+                    with self.subTest(shell=shell, code=code):
+                        script = 'set -e\n[[ "$1" == test ]]\necho transferred\n'
+                        if code:
+                            script += f"exit {code}\n"
+                        (root / "deploy-remote.sh").write_text(script, newline="\r\n")
+                        result = subprocess.run(
+                            [shell, "-NoProfile", "-File", "./deploy.ps1", "-Host", "localhost",
+                             "-Branch", "test", "-IdentityFile", "./key"],
+                            cwd=root, env=env, capture_output=True, text=True, timeout=30,
+                        )
+                        self.assertIn("transferred", result.stdout, result.stderr)
+                        if code:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("exit code 17", result.stderr)
+                        else:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_migration_existing_state_and_rollback(self):
         bash = shutil.which("bash") if os.name != "nt" else "C:/Program Files/Git/bin/bash.exe"
         if not bash or not Path(bash).exists():
