@@ -84,6 +84,8 @@ class ScoreForm(discord.ui.Modal):
         for slot, (uid, name) in enumerate(zip(group["users"], names), 1):
             if show_slots:
                 name = f"{slot}. {name}"[:45]
+            if uid in group.get("fillers", []):
+                name = name[:36] + " (Filler)"
             field = discord.ui.TextInput(
                 label=name,
                 placeholder=f"0–{3 * group['n']} points",

@@ -4,11 +4,17 @@ Each server can run one CM at a time. Anyone in the server with a human Discord 
 
 ## For participants
 
-1. Use **Register** on the announcement or `/cm join`. An optional `/link_trainer` link to a club in this server supplies your name. Otherwise CM uses your Discord display name. You can use **Withdraw** or `/cm leave` while registration is open and you have no published assignment.
+1. Use **Register** on the announcement or `/cm join`. If you used `/link_trainer` for a club in this server, CM uses that trainer’s in-game name automatically. Otherwise, enter your in-game name in the private registration form. Your registered name stays fixed for the event. You can use **Withdraw** or `/cm leave` while registration is open and you have no published assignment.
 2. Check `/cm status` or `/cm group`. Open the coordination link and agree who will create the rooms. Each trainer brings three Umas. Anyone in your group can create any of the rooms.
 3. Optionally select **Add Room IDs** or `/cm rooms`. Enter one or more IDs separated by spaces or commas. **Update Room IDs** replaces the whole list. **Notify Opponents** pings the others once per changed list. Rooms and threads are visible to other users with channel access.
 4. After the races, select **Submit Results** on the group card or use `/cm submit`. A private form opens with your group's trainer names. Enter each trainer's total points, including any zeros, and press **Submit**. Only one person needs to submit. If the group takes time to load, choose **Open scores** when prompted.
 5. Valid results count immediately. Check the group card and contact an administrator if the scores are wrong. Duplicate submissions are blocked.
+
+### Racing twice as a filler
+
+When the field is uneven, the bot may give you one extra **🔄 Filler** group in a qualification round. Use the same three Umas in both groups and race to win. You can finish the groups in either order. Only your **Scoring** assignment counts toward qualification, wins and win rate. Your profile tracks filler appearances separately and includes everyone you raced in opponent history.
+
+Use `/cm group`, `/cm rooms` or `/cm submit` to choose between assignments. Buttons inside a group thread always target that group. Anyone in the group can share rooms or submit all three scores, including the fillers’ scores. For example, if you score 7 as a filler and 3 in your scoring group, your standings show 3. Your opponents keep their actual placements.
 
 ### Reporting scores
 
@@ -37,7 +43,7 @@ Open `/cm manage` for all organizer actions after creation. The dashboard shows 
 
 | Dashboard control | Actions |
 | --- | --- |
-| **Participants** | Add a member, edit a name, remove an unassigned entrant, seed or close registration |
+| **Participants** | Add a linked member, remove or seed an unassigned entrant, or close registration permanently |
 | **Prepare draw** or **Regenerate** | Review proposed groups and swap trainers before publication |
 | **Groups & results** | Review submissions, correct scores and assist groups |
 | **Publish** or **Complete** | Confirm the next stage or the championship result |
@@ -48,13 +54,15 @@ Round 1 spreads returning trainers by their most recent completed CM placement a
 
 With four entrants, three start racing and one waits. When two more join, the bot publishes Group 2 automatically. This repeats for every three waiting trainers, even after earlier groups finish. If fewer than three register initially, the first group starts when the third trainer joins. Published groups and results stay intact.
 
-Use **Participants → Close registration** to stop late entries. Closing early also publishes complete Round 1 groups. Use **Reopen registration** to accept more players during Round 1. For an unscored published group, **Groups & results** allows a confirmed replacement with an unregistered member. Before Round 2, close registration, resolve any unassigned entrants and finish all groups.
+Use **Participants → Close registration** to stop late entries. Closing requires at least three entrants and publishes any remaining groups. For one waiting trainer, the bot picks two fillers. For two waiting trainers, it picks one. It avoids pairing fillers from the same group where possible and balances seeds and newcomer representation. It never changes an existing group to make room. **Closing registration is permanent**, even when everyone fits into groups of three. Administrators cannot reopen the roster, rename participants or substitute an unregistered member. While registration is open, administrators can add members with a matching trainer link. Other members register themselves using `/cm join`. Before Round 2, close registration and finish every group, including the extra group.
+
+Use **Groups & results → Replace a filler** for an unscored group. Choose the current filler, a registered trainer with a scoring assignment outside this group and no other filler duty, then give a reason and confirm. The bot clears the affected room IDs and announces the new lineup. Changing a filler within the existing roster keeps registration locked.
 
 ### Approve and advance
 
 New player submissions require no approval. Use **Groups & results** for disputes and any submissions still pending from before the update. **Correct** creates a replacement pending review. **Override score** records an exceptional validated result for a missing group with a reason and explicit confirmation. For manual race entry use `races 123 213 123`, where each number is a trainer slot and each block is a finish order.
 
-Rounds 2 and 3 use cumulative qualification points. The draw first minimizes prior encounters and then squared point differences. Up to 15 entrants the search is exact. Larger draws use deterministic best-effort optimization and flag repeats. Check the draft before confirming it. Each round consists of three races per group, distributing 12 points.
+Rounds 2 and 3 use cumulative qualification points. The bot chooses the extra group and its fillers together with the other groups. It minimizes repeat encounters (including filler races), then favors fewer previous filler duties this CM, then minimizes squared point differences. Further ties favor rotating the scoring slots in the extra group and fewer filler duties in completed server tournaments. Each trainer has exactly one scoring group and at most one filler group per round. Swapping trainers in a draft exchanges all their assignments. Up to 15 entrants the search is exact. Larger draws use deterministic best-effort optimization and flag repeats. Check the draft before confirming it. Each round consists of three races per group, distributing 12 points before filler scores are excluded. Finals and tiebreakers never use fillers.
 
 When all assigned groups have recorded results, the bot mentions the tournament creator and shows group and race counts. If registration is open or anyone is waiting, use **Manage Tournament** to review the roster. The notice updates as trainers join.
 
@@ -66,11 +74,11 @@ Corrections recalculate totals without changing published Swiss assignments. If 
 
 A tie across the third-place cutoff or for first in the final requires a one-race tiebreaker. When more than three trainers contend, select two or three eligible members for each heat. Last place leaves contention. Repeat until the remaining trainers can race together. The submitted finish order determines advancement immediately. Tiebreakers leave accumulated points unchanged.
 
-Confirm the final draft for three trainers. They coordinate five races worth 20 points in total, starting from zero. Approve the result and any championship tiebreaker, then confirm **Complete**. The bot posts the outcome and preserves the event for history and seeding.
+Confirm the final draft for three trainers. They coordinate five races worth 20 points in total, starting from zero. After the result and any championship tiebreaker, confirm **Complete**. The bot posts the outcome and preserves the event for history and seeding.
 
 ## Deployment and recovery
 
-Back up PostgreSQL before deploying. Normal startup adds the `cm_` tables and indexes through `Database.initialize_schema()` and syncs slash commands. No new runtime packages or external migration commands are required. The database role needs schema creation privileges. Existing user links and club records are unchanged.
+Back up PostgreSQL before deploying. Normal startup adds the `cm_` tables and indexes through `Database.initialize_schema()` and syncs slash commands. No new runtime packages or external migration commands are required. The database role needs permission to alter `cm_group_members`. Startup adds `is_filler` to its primary key and preserves existing assignments as scoring slots. On recovery, closed Round 1 events with at least three entrants and waiting trainers automatically publish the missing groups. Existing user links and club records are unchanged.
 
 State, submitted results, room revisions, organizer actions and Discord message references persist in PostgreSQL. The worker retries delivery and reconciles active messages on reconnect. After a restart, reopen private menus with the corresponding slash command. If the tournament channel becomes inaccessible, restore permissions and check the bot logs.
 

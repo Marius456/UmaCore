@@ -6,11 +6,11 @@ from itertools import combinations
 from time import time
 from uuid import uuid4
 
-from .matching import seeded, swiss
+from .matching import seeded, seeded_fillers, swiss
 from .scoring import ranked, require, score
 
 QUAL = ("Q1", "Q2", "Q3")
-RULES = (
+BASE_RULES = (
     "**Champions Meeting rules**\n"
     "• Three trainers per group. Bring three Umas each.\n"
     "• Qualification has three rounds, with three races per round. Points carry over.\n"
@@ -23,15 +23,17 @@ RULES = (
     "• Coordinate with your group and create rooms in game. Sharing room IDs is optional. "
     "One group member submits the results. Valid scores count immediately."
 )
+RULES = BASE_RULES + (
+    "\n• Uneven field? You may race twice. Use the same three Umas in both groups. "
+    "Only your scoring group counts, in either race order. Fillers race to win."
+)
 END = ("Completed", "Cancelled")
 ADMIN = {
     "add",
     "remove",
-    "rename",
     "seed",
     "close",
     "start_q1",
-    "open",
     "draw",
     "swap",
     "publish",
@@ -43,7 +45,7 @@ ADMIN = {
     "override",
     "reopen",
     "deadline",
-    "replace",
+    "refill",
 }
 
 
@@ -64,6 +66,7 @@ class Event:
     groups: dict = field(default_factory=dict)
     draft: dict = field(default_factory=dict)
     history: dict = field(default_factory=dict)
+    past_fillers: dict = field(default_factory=dict)
     tie: dict = field(default_factory=dict)
     decisions: dict = field(default_factory=dict)
     conflict: bool = False
@@ -72,11 +75,20 @@ class Event:
 
     def __post_init__(self):
         # Refresh the built-in rules on active snapshots created before automatic scoring.
-        if self.stage not in END and self.rules == RULES.replace(
-            "One group member submits the results. Valid scores count immediately.",
-            "One group member submits the results for administrator approval.",
+        if self.stage not in END and self.rules in (
+            BASE_RULES,
+            BASE_RULES.replace(
+                "One group member submits the results. Valid scores count immediately.",
+                "One group member submits the results for administrator approval.",
+            ),
         ):
             self.rules = RULES
+        if any(g.get("fillers") for g in self.valid("Q1").values()):
+            self.opened = False
+
+    @property
+    def registration_locked(self):
+        return not self.opened
 
     @property
     def active(self):
@@ -96,12 +108,30 @@ class Event:
     def publish_waiting(self):
         """Only draw unassigned trainers. Never advance beyond Q1 here."""
         require(self.stage in ("Registration", "Q1"), "Round 1 has ended.")
+        deadline = self.next_deadline
         if len(self.waiting()) >= 3:
             if self.draft.get("stage") != "Q1":
                 self.prepare()
             self.publish()
         else:
             self.stage = "Q1"
+
+        if not self.opened and self.waiting() and len(self.active) >= 3:
+            waiting = sorted(self.waiting())
+            taken = {u for g in self.current().values() for u in g.get("fillers", [])}
+            fillers = seeded_fillers(
+                self.active,
+                self.history,
+                waiting,
+                set(self.active) - set(waiting) - taken,
+                self.opponents(),
+                self.past_fillers,
+            )
+            self.next_deadline = deadline
+            self.draft = dict(
+                stage="Q1", groups=[waiting + fillers], mode="seeded", fillers=fillers
+            )
+            self.publish()
 
     def current(self):
         return self.valid(self.stage)
@@ -143,7 +173,7 @@ class Event:
                             rows[u] = [(3, 1, 0)[order.index(u)] for order in result["orders"]]
             elif not final and s in QUAL and result:
                 for u, n in result["points"].items():
-                    if u in rows:
+                    if u in rows and u not in g.get("fillers", []):
                         rows[u][QUAL.index(s)] = n
                         totals[u] += n
         return rows, totals
@@ -220,6 +250,7 @@ class Event:
                 self.stage = "Awaiting tiebreaker"
 
     def prepare(self, heat=None):
+        fillers = []
         require(not self.conflict, "Resolve changed finalists first.")
         if self.stage == "Awaiting tiebreaker":
             require(
@@ -243,16 +274,42 @@ class Event:
             require(self.ready(), "Close registration, resolve leftovers and finish all groups.")
             if self.stage in ("Q1", "Q2"):
                 stage = QUAL[QUAL.index(self.stage) + 1]
-                groups, mode = swiss(self.table()[1], self.opponents())
+                duties, extra = Counter(), Counter()
+                for g in self.valid().values():
+                    if g.get("fillers"):
+                        duties.update(g["fillers"])
+                        extra.update(set(g["users"]) - set(g["fillers"]))
+                groups, mode = swiss(
+                    self.table()[1], self.opponents(), duties, extra, self.past_fillers
+                )
+                remainder = len(self.active) % 3
+                if remainder:
+                    fillers = groups[-1][remainder:]
             else:
                 require(self.stage == "Q3" and self.selected(False), "No further draw required.")
                 stage, groups, mode = "Final", [self.selected(False)], "finalists"
-        self.draft = dict(stage=stage, groups=groups, mode=mode)
+        self.draft = dict(stage=stage, groups=groups, mode=mode, fillers=fillers)
 
     def publish(self):
         require(self.draft and not self.conflict, "Generate a valid draft first.")
         stage, groups = self.draft["stage"], self.draft["groups"]
+        fillers = self.draft.get("fillers", [])
+        require(
+            groups and all(len(set(g)) == len(g) for g in groups), "Duplicate trainer in group."
+        )
+        require(
+            not fillers
+            or (
+                stage in QUAL
+                and len(fillers) in (1, 2)
+                and groups[-1][-len(fillers) :] == fillers
+                and len(set(fillers)) == len(fillers)
+            ),
+            "Invalid filler slots.",
+        )
         flat = [u for group in groups for u in group]
+        if fillers:
+            flat = flat[: -len(fillers)]
         require(
             len(set(flat)) == len(flat) and set(flat) <= set(self.active),
             "Duplicate or inactive trainer.",
@@ -260,23 +317,35 @@ class Event:
         if not stage.startswith("TB"):
             require(all(len(group) == 3 for group in groups), "Groups must have three trainers.")
         if stage == "Q1":
+            waiting = set(self.waiting())
+            used = {u for g in self.valid("Q1").values() for u in g.get("fillers", [])}
             require(
-                set(flat) <= set(self.waiting()) and len(self.waiting()) - len(flat) < 3,
-                "Roster changed. Regenerate.",
+                set(flat) <= waiting and len(waiting) - len(flat) < 3, "Roster changed. Regenerate."
             )
+            if fillers:
+                require(
+                    not self.opened
+                    and set(flat) == waiting
+                    and set(fillers) <= set(self.active) - waiting - used,
+                    "Invalid Round 1 fillers.",
+                )
         elif stage in QUAL:
-            require(self.ready() and set(flat) == set(self.active), "Incomplete draw.")
+            require(
+                self.ready() and set(flat) == set(self.active) and set(fillers) <= set(flat),
+                "Incomplete draw.",
+            )
         elif stage == "Final":
             require(self.ready() and set(flat) == set(self.selected(False)), "Cutoff changed.")
         else:
             require(self.tie and set(flat) <= set(self.tie["remaining"]), "Tie changed.")
         self.stage = stage
-        for users in groups:
+        for index, users in enumerate(groups):
             key = str(len(self.groups) + 1)
             self.groups[key] = dict(
                 stage=stage,
                 number=len(self.current()) + 1,
                 users=users,
+                fillers=fillers if index == len(groups) - 1 else [],
                 n=5 if stage == "Final" else 3 if stage in QUAL else 1,
                 deadline=self.next_deadline,
                 rooms=[],
@@ -293,41 +362,27 @@ class Event:
         require(action not in ADMIN or admin, "Administrator permission required.")
         user = data.get("user", actor)
         value = data.get("value", "").strip()
-        if action in ("join", "add", "leave", "remove", "seed", "rename", "replace"):
+        if action in ("join", "add", "leave", "remove", "seed"):
+            require(self.opened, "Registration is permanently locked.")
             require(admin or user == actor, "Only manage your own registration.")
             # A join can win the row lock just before the deadline worker. Draw
             # the original field first so late entrants cannot change its groups.
             if self.stage == "Registration" and self.opened and time() >= self.deadline:
                 self.publish_waiting()
-            if action != "rename":
-                require(self.stage in ("Registration", "Q1"), "Registration period ended.")
-                self.draft = {}
-            if action in ("join", "leave"):
-                require(self.opened, "Registration closed.")
-            if action in ("join", "add", "replace"):
+            require(self.stage in ("Registration", "Q1"), "Registration period ended.")
+            self.draft = {}
+            if action in ("join", "add"):
                 require(user not in self.active, "Already registered.")
-                if action == "replace":
-                    old = data["old"]
-                    g = self.current().get(data["group"])
-                    require(
-                        g
-                        and old in g["users"]
-                        and not g["pending"]
-                        and not g["approved"]
-                        and value,
-                        "Replace only an unscored Q1 slot with a reason.",
-                    )
-                    g["users"][g["users"].index(old)] = user
-                    g.update(rooms=[], notified=False)
-                    self.players[old]["active"] = False
-                self.players[user] = dict(
-                    name=data["name"][:60], member=data.get("member"), active=True, seed=None
+                name = data.get("name", "").strip()
+                require(
+                    0 < len(name) <= 60 and name.isprintable(),
+                    "Enter your in-game name on one line (1–60 characters).",
                 )
-                if self.stage == "Q1" and action != "replace":
+                self.players[user] = dict(
+                    name=name, member=data.get("member"), active=True, seed=None
+                )
+                if self.stage == "Q1":
                     self.publish_waiting()
-            elif action == "rename":
-                require(user in self.active and 0 < len(value) <= 60, "Choose a trainer and name.")
-                self.players[user]["name"] = value
             else:
                 require(user in self.waiting(), "Only unassigned trainers can leave or be seeded.")
                 if action == "seed":
@@ -342,11 +397,12 @@ class Event:
             )
             self.opened = self.opened or data.get("late_registration", False)
             self.publish_waiting()
-        elif action in ("open", "close"):
+        elif action == "close":
             require(self.stage in ("Registration", "Q1"), "Registration period ended.")
-            self.opened = action == "open"
-            if self.opened:
-                self.draft = {}
+            require(
+                len(self.active) >= 3, "At least three trainers are needed to close registration."
+            )
+            self.opened = False
             self.publish_waiting()
         elif action == "deadline":
             require(data["deadline"] > time(), "Use a future deadline.")
@@ -359,6 +415,9 @@ class Event:
             require(a != b and all(any(u in g for g in groups) for u in (a, b)), "Invalid swap.")
             self.draft.update(
                 groups=[[b if u == a else a if u == b else u for u in g] for g in groups],
+                fillers=[
+                    b if u == a else a if u == b else u for u in self.draft.get("fillers", [])
+                ],
                 mode="manual",
             )
         elif action == "publish":
@@ -398,7 +457,22 @@ class Event:
                 "Group closed.",
             )
         require(not self.conflict, "Finalists changed. Review required.")
-        if action in ("rooms", "append", "notify"):
+        if action == "refill":
+            old, new = data["old"], data["user"]
+            require(
+                value and old in g.get("fillers", []) and not g["approved"] and not g["pending"],
+                "Choose an unscored filler slot and provide a reason.",
+            )
+            assigned = {u for h in self.current().values() for u in h["users"]}
+            used = {u for h in self.current().values() for u in h.get("fillers", [])}
+            require(
+                new in assigned - used - set(g["users"]),
+                "Choose another assigned trainer without a filler duty.",
+            )
+            g["users"][g["users"].index(old)] = new
+            g["fillers"][g["fillers"].index(old)] = new
+            g.update(rooms=[], notified=False, feedback="")
+        elif action in ("rooms", "append", "notify"):
             require(not g["approved"], "Group finished.")
             if action == "notify":
                 require(g["rooms"] and not g["notified"], "No new rooms to announce.")

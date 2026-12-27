@@ -28,6 +28,19 @@ CREATE TABLE IF NOT EXISTS cm_group_members (
  FOREIGN KEY(event,num,stage) REFERENCES cm_groups(event,num,stage),
  FOREIGN KEY(event,uid) REFERENCES cm_participants
 );
+-- Upgrade existing assignments in place. All pre-filler rows are scoring slots.
+DO $cm$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='cm_group_members'::regclass
+                AND attname='is_filler' AND NOT attisdropped) THEN
+    ALTER TABLE cm_group_members
+      ADD COLUMN is_filler boolean NOT NULL DEFAULT false,
+      DROP CONSTRAINT cm_group_members_pkey,
+      ADD PRIMARY KEY(event,stage,uid,is_filler),
+      ADD UNIQUE(event,num,uid),
+      ADD CHECK (NOT is_filler OR stage IN ('Q1','Q2','Q3'));
+ END IF;
+END $cm$;
 CREATE TABLE IF NOT EXISTS cm_rooms (
  event uuid, num int, revision bigint, actor bigint, rooms text[] NOT NULL,
  updated_at timestamptz DEFAULT now(), PRIMARY KEY(event,num,revision),

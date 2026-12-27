@@ -95,9 +95,10 @@ def round_notice(e):
             lines.append(
                 f"Waiting for {need} more trainer{'s' if need != 1 else ''} to form another group."
             )
+            lines.append("Close registration to assign fillers automatically.")
         elif waiting:
             lines.append(
-                "Reopen registration or resolve the remaining trainers under **Participants**."
+                "Waiting for the remaining Round 1 assignments."
             )
         else:
             lines.append("Close registration under **Participants** when you're ready for Round 2.")
@@ -119,7 +120,8 @@ def progress(e):
     groups = e.current()
     counts = Counter(map(status, groups.values()))
     races = sum(g["n"] for g in e.valid().values() if g["approved"] and g["n"] > 1)
-    expected = 9 * len(e.active) // 3 + 5
+    q1 = len(e.valid("Q1")) + (len(e.waiting()) + 2) // 3
+    expected = 3 * q1 + 6 * ((len(e.active) + 2) // 3) + 5
     lines = [
         f"**{clean(e.name)} • {label(e.stage)}** · {len(e.active)} trainers",
         f"Completed races {races}/{expected} excluding tiebreakers · "
@@ -172,10 +174,16 @@ def registration(e):
         *([e.settings] if e.settings else []),
         f"**Registered · {len(e.active)}**",
     ]
-    assignments = {u: g["number"] for g in e.valid("Q1").values() for u in g["users"]}
+    if e.registration_locked:
+        lines.insert(1, "🔒 Registration permanently locked.")
+    assignments = {}
+    for g in e.valid("Q1").values():
+        for u in g["users"]:
+            role = " (filler)" if u in g.get("fillers", []) else ""
+            assignments.setdefault(u, []).append(f"Round 1 Group {g['number']}{role}")
     lines.extend(
         f"{i}. {clean(p['name'])} <@{u}>"
-        + (f" · Round 1 Group {assignments[u]}" if u in assignments else " · unassigned")
+        + (" · " + " · ".join(assignments[u]) if u in assignments else " · unassigned")
         for i, (u, p) in enumerate(e.active.items(), 1)
     )
     return lines
@@ -203,15 +211,21 @@ def result_lines(e, g, result):
         elif result["counts"]:
             wins, seconds, thirds = result["counts"][u]
             line += f" · 1st × {wins}, 2nd × {seconds}, 3rd × {thirds}"
+        if u in g.get("fillers", []):
+            line += " · 🔄 Filler"
         lines.append(line)
     return lines
+
+
+def trainer_mention(g, u):
+    return f"<@{u}>" + (" 🔄 Filler" if u in g.get("fillers", []) else "")
 
 
 def coordination(e, k, *, review=False):
     g = e.groups[k]
     lines = [f"**{clean(e.name)} • {label(g['stage'])} • Group {g['number']}**"]
     races = "1 race" if g["n"] == 1 else f"{g['n']} races"
-    slots = " · ".join(f"{i}. <@{u}>" for i, u in enumerate(g["users"], 1))
+    slots = " · ".join(f"{i}. {trainer_mention(g, u)}" for i, u in enumerate(g["users"], 1))
     if g["approved"]:
         lines.append(f"✅ **Group results** · {races}")
         lines.extend(result_lines(e, g, g["approved"]))
@@ -233,6 +247,10 @@ def coordination(e, k, *, review=False):
             lines.extend(result_lines(e, g, g["pending"]))
     if review and (g["approved"] or g["pending"]):
         lines.append("Submission slots · " + slots)
+    if g.get("fillers"):
+        lines.append(
+            "🔄 Filler scores do not count toward qualification. Use the same team in both groups."
+        )
     if g["feedback"]:
         lines.append("Rejected · " + g["feedback"])
     return "\n".join(lines)
@@ -246,6 +264,9 @@ def draft_lines(e):
     prior = e.opponents()
     mode = e.draft["mode"]
     repeats, diff = map(sum, zip(*(cost(g, points, prior) for g in groups)))
+    fillers = e.draft.get("fillers", [])
+    if len(fillers) == 2 and any(set(fillers) <= set(g) for g in groups[:-1]):
+        repeats += 1
     warning = " (unavoidable)" if repeats and mode == "exact" else ""
     lines = [
         f"**Draft • {label(e.draft['stage'])} • {mode}**",
@@ -262,6 +283,8 @@ def draft_lines(e):
                     if seed
                     else (f"previous #{e.history[u][0]}" if u in e.history else "unranked")
                 )
+            if i == len(groups) and u in fillers:
+                info += " · 🔄 Filler"
             trainers.append(f"{clean(e.players[u]['name'])} ({info})")
         lines.append(f"{i}. " + " · ".join(trainers))
         for a, b in combinations(sorted(group), 2):

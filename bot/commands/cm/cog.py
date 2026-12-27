@@ -55,7 +55,7 @@ async def trainer(member, guild):
             club = await Club.get_by_id(m.club_id)
             if club and club.belongs_to_guild(guild):
                 return dict(name=m.trainer_name, member=str(m.member_id))
-    return dict(name=member.display_name)
+    return None
 
 
 PUBLIC = {
@@ -65,6 +65,7 @@ PUBLIC = {
         ("My Status", "status"),
         ("View Rules", "rules"),
     ],
+    "locked_registration": [("My Status", "status"), ("View Rules", "rules")],
     "board": [("My Group", "group"), ("Standings", "standings"), ("Manage", "manage")],
     "manage_round": [("Manage Tournament", "manage")],
     "review_round": [("Review Matchmaking", "manage"), ("View Standings", "standings")],
@@ -122,9 +123,14 @@ class ChampionsMeeting(commands.Cog):
             await i.response.defer(ephemeral=True, thinking=True)
         try:
             require(i.guild_id == e.guild and not i.user.bot, "Invalid server or member.")
-            if action in ("add", "join", "replace"):
-                member = kw.pop("target", i.user)
-                kw.update(await trainer(member, e.guild), user=str(member.id))
+            if action == "add":
+                member = kw.pop("target")
+                profile = await trainer(member, e.guild)
+                require(
+                    profile,
+                    "No linked trainer in this server. Ask this player to use /cm join and enter their in-game name.",
+                )
+                kw.update(profile, user=str(member.id))
             if action == "deadline":
                 kw["deadline"] = timestamp(kw.pop("value"))
             if action == "swap":
@@ -151,17 +157,15 @@ class ChampionsMeeting(commands.Cog):
             if action in (
                 "add",
                 "remove",
-                "rename",
                 "seed",
                 "close",
-                "open",
                 "deadline",
                 "publish",
                 "approve",
                 "reject",
                 "reopen",
                 "override",
-                "replace",
+                "refill",
                 "correct",
             ):
                 await send(i, "Saved.")
@@ -235,46 +239,82 @@ class ChampionsMeeting(commands.Cog):
                     "This notice has changed. Use the latest tournament message.",
                 )
             else:
-                require(key and key.startswith(source + ":"), "This control has expired.")
+                prefix = "registration" if source == "locked_registration" else source
+                require(key and key.startswith(prefix + ":"), "This control has expired.")
             if source == "group":
                 group = key.split(":")[1]
                 require(group in e.current(), "That round has ended.")
         return e, group
 
+    async def registration_context(self, i, source):
+        e, _ = await self.context_for(i, source)
+        require(e.opened, "Registration is permanently locked.")
+        require(str(i.user.id) not in e.active, "Already registered.")
+        return e, await trainer(i.user, e.guild)
+
+    async def register(self, i, e, profile):
+        if profile:
+            return await self.mutate(i, e, "join", **profile)
+
+        async def submit(j, name):
+            if j.user.id != i.user.id:
+                return await send(j, "This registration belongs to another trainer.")
+            await self.mutate(j, e, "join", name=name)
+
+        async def prompt(j):
+            form = Form(
+                "Register for CM", [("In-game trainer name", "As shown in Uma Musume")], submit
+            )
+            form.children[0].style = discord.TextStyle.short
+            form.children[0].max_length = 60
+            await j.response.send_modal(form)
+
+        if i.response.is_done():
+            return await send(
+                i, "Enter your in-game name to register.", Panel().button("Enter name", prompt)
+            )
+        await prompt(i)
+
     async def open(self, i, op, source=None):
         room_modal = source == "group" and op in ("rooms", "append")
-        if not room_modal and op != "submit":
+        if not room_modal and op not in ("submit", "join"):
             await i.response.defer(ephemeral=True, thinking=True)
         try:
-            if op == "submit":
+            if op in ("submit", "join"):
                 # A modal needs the initial Discord response. Defer only on a slow lookup.
-                lookup = asyncio.create_task(self.context_for(i, source))
+                resolve = self.registration_context if op == "join" else self.context_for
+                lookup = asyncio.create_task(resolve(i, source))
                 _, pending = await asyncio.wait({lookup}, timeout=MODAL_LOOKUP_SECONDS)
                 if pending:
                     await i.response.defer(ephemeral=True, thinking=True)
+                if op == "join":
+                    e, profile = await lookup
+                    return await self.register(i, e, profile)
                 e, group = await lookup
             else:
                 e, group = await self.context_for(i, source)
             actor = str(i.user.id)
-            if op in ("join", "leave"):
+            if op == "leave":
                 return await self.mutate(i, e, op)
             if op == "standings":
                 return await show(i, board(e))
             if op == "rules":
                 return await send(i, e.rules)
-            own = next((k for k, g in e.current().items() if actor in g["users"]), None)
+            own = [k for k, g in e.current().items() if actor in g["users"]]
             if op == "status":
                 lines = progress(e)
                 if actor in e.active:
                     lines.append(f"Registered · {e.table()[1][actor]} qualification points")
-                    if own:
-                        lines.append(coordination(e, own))
+                    for k in own:
+                        lines.append(coordination(e, k))
                 else:
                     lines.append("You are not registered.")
                 return await show(i, lines)
             if op in ("group", "rooms", "append", "submit", "notify"):
-                k = group or own
-                require(k and (k == own or administrator(i)), "No matching current group.")
+                if not group and len(own) > 1:
+                    return await self.assignments(i, e, own, op)
+                k = group or (own[0] if own else None)
+                require(k and (k in own or administrator(i)), "No matching current group.")
                 if op == "submit":
                     return await self.score_entry(i, e, k)
                 if op == "notify":
@@ -294,6 +334,25 @@ class ChampionsMeeting(commands.Cog):
             await send(i, str(exc))
         except asyncio.TimeoutError:
             await send(i, "The request timed out. Check your group before retrying.")
+
+    async def assignments(self, i, e, keys, op):
+        actor = str(i.user.id)
+        panel = Panel()
+        lines = ["**Your assignments** · Use the same three Umas in both groups."]
+        for k in sorted(keys, key=lambda key: e.groups[key]["number"]):
+            g = e.groups[k]
+            role = "Filler" if actor in g.get("fillers", []) else "Scoring"
+            title = f"Group {g['number']} · {role}"
+            opponents = " · ".join(f"<@{u}>" for u in g["users"] if u != actor)
+            link = await self.group_link(e, k) if op == "group" else ""
+            lines.append(f"{title} · {opponents} · {status(g)}{link}")
+            callback = self.score_entry if op == "submit" else self.group_panel
+            panel.button(
+                title,
+                partial(callback, e=e, k=k),
+                disabled=op != "group" and bool(g["pending"] or g["approved"]),
+            )
+        await send(i, "\n".join(lines), panel)
 
     async def score_entry(self, i, e, k):
         g = e.groups[k]
@@ -349,14 +408,18 @@ class ChampionsMeeting(commands.Cog):
             if g["n"] != 1:
                 v.button("Submit totals or counts", summary)
         text = coordination(e, k)
+        text += await self.group_link(e, k)
+        await send(i, text, v if v.children else None)
+
+    async def group_link(self, e, k):
         ref = await self.store.db.fetchrow(
             "SELECT channel,message FROM cm_messages WHERE event=$1 AND kind=$2",
             UUID(e.id),
             "group:" + k,
         )
         if ref:
-            text += f"\n[Coordination](https://discord.com/channels/{e.guild}/{ref['channel']}/{ref['message']})"
-        await send(i, text, v if v.children else None)
+            return f"\n[Coordination](https://discord.com/channels/{e.guild}/{ref['channel']}/{ref['message']})"
+        return ""
 
     async def dashboard(self, i, e):
         if not administrator(i) or i.guild_id != e.guild:
@@ -412,6 +475,8 @@ class ChampionsMeeting(commands.Cog):
                 async def swap(j, value):
                     await self.mutate(j, e, "swap", value=value)
 
+                if e.draft.get("fillers"):
+                    lines.append("Swapping trainers exchanges both scoring and filler assignments.")
                 v.member("Swap two trainers", swap, minimum=2, maximum=2)
             v.button(
                 "Publish", self.confirm(e, "publish", "Publish these groups and notify trainers?")
@@ -422,41 +487,36 @@ class ChampionsMeeting(commands.Cog):
 
     async def roster(self, i, e):
         v = Panel()
-        if e.stage in ("Registration", "Q1"):
-            if e.opened and e.stage == "Registration":
-                v.button(
-                    "Close registration",
-                    self.confirm(
-                        e,
-                        "close",
-                        "Close registration now and publish all complete Round 1 groups?",
-                    ),
-                )
-            elif e.opened:
-                v.button("Close registration", partial(self.mutate, e=e, action="close"))
-            else:
-                v.button("Reopen registration", partial(self.mutate, e=e, action="open"))
+        if e.registration_locked or e.stage not in ("Registration", "Q1"):
+            return await show(i, registration(e))
 
-            async def add(j, member):
-                await self.mutate(j, e, "add", target=member)
+        v.button(
+            "Close registration",
+            self.confirm(
+                e,
+                "close",
+                "Close registration permanently? Any remaining Round 1 slots will be filled automatically.",
+            ),
+        )
 
-            v.member("Add a server member", add)
+        async def add(j, member):
+            await self.mutate(j, e, "add", target=member)
+
+        v.member("Add a linked trainer", add)
 
         async def edit(j, member):
             u = str(member.id)
-            if u not in e.active:
-                return await send(j, "Not registered.")
-            controls = Panel().button(
-                "Rename", self.form(e, "rename", "Display name", "Tournament only", user=u)
+            if u not in e.waiting():
+                return await send(j, "Choose a registered trainer without a group.")
+            controls = Panel()
+            controls.button(
+                "Seed", self.form(e, "seed", "Seed", "Positive number, 0 to clear", user=u)
             )
-            if u in e.waiting():
-                controls.button(
-                    "Seed", self.form(e, "seed", "Seed", "Positive number, 0 to clear", user=u)
-                )
-                controls.button("Remove", self.confirm(e, "remove", f"Remove <@{u}>?", user=u))
+            controls.button("Remove", self.confirm(e, "remove", f"Remove <@{u}>?", user=u))
             await send(j, f"<@{u}> · {u}", controls)
 
-        v.member("Edit participant", edit)
+        if e.waiting():
+            v.member("Seed or remove an unassigned trainer", edit)
         await show(i, registration(e), v)
 
     async def reviews(self, i, e, page=0):
@@ -488,21 +548,21 @@ class ChampionsMeeting(commands.Cog):
             elif k in e.current():
                 v.button("Coordinate", partial(self.group_panel, e=e, k=k))
                 v.button("Override score", self.exceptional(e, "override", group=k), danger=True)
-                if e.stage == "Q1":
+                if g.get("fillers"):
 
-                    async def replace(q, member):
+                    async def refill(q, member):
                         async def target(m, new):
                             await self.exceptional(
-                                e, "replace", group=k, old=str(member.id), target=new
+                                e, "refill", group=k, old=str(member.id), user=str(new.id)
                             )(m)
 
                         await send(
                             q,
-                            "Select an unregistered replacement.",
-                            Panel().member("Replacement", target),
+                            "Choose an assigned trainer outside this group without another filler duty.",
+                            Panel().member("New filler", target),
                         )
 
-                    v.member("Replace a Q1 participant", replace)
+                    v.member("Replace a filler", refill)
             await show(j, text.splitlines(), v if v.children else None)
 
         v = Panel().choose(
@@ -589,6 +649,7 @@ class ChampionsMeeting(commands.Cog):
             f"**{clean(s['name'])}** • {s['events']} tournaments • Best #{s['best']}",
             f"Championships {s['titles']} • Podiums {s['podiums']} • Finals {s['finals']}",
             f"Qualification {s['qualification']} pt • {s['wins']} wins in {s['known']} known races ({rate})",
+            f"Filler groups · {s['fillers']} (excluded from competitive results)",
             "**Opponents by groups shared**",
         ]
         await show(interaction, lines + [f"<@{v}> × {n}" for v, n in s["opponents"].most_common()])

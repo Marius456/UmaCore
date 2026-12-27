@@ -60,9 +60,7 @@ class Rules(unittest.TestCase):
         self.assertNotIn("Round 1 Complete", text)
         e.apply("join", "5", name="Late")
         self.assertIn("1 more trainer to form", round_notice(e)[0])
-        admin(e, "close")
-        self.assertIn("Reopen registration", round_notice(e)[0])
-        admin(e, "open")
+        self.assertIn("assign fillers automatically", round_notice(e)[0])
         e.apply("join", "6", name="Sixth")
         self.assertIsNone(round_notice(e))
         admin(e, "override", group="2", value="7 5 0", reason="Verified")
@@ -199,6 +197,142 @@ class Rules(unittest.TestCase):
         with self.assertRaises(Invalid):
             e.apply("join", "7", name="X")
 
+    def test_filler_rounds_and_completion(self):
+        for size in (4, 5, 7, 8, 10, 11, 13, 14, 16, 17):
+            with self.subTest(size=size):
+                e = event(size)
+                admin(e, "close")
+                for stage in ("Q1", "Q2", "Q3"):
+                    if stage != "Q1":
+                        admin(e, "draw")
+                        self.assertIn("Filler", " ".join(draft_lines(e)))
+                        self.assertEqual(e.draft["mode"], "exact" if size <= 15 else "best effort")
+                        admin(e, "publish")
+                    self.assertEqual(e.stage, stage)
+                    scoring, fillers = [], []
+                    for k, g in reversed(list(e.current().items())):
+                        self.assertEqual(len(set(g["users"])), 3)
+                        fillers.extend(g["fillers"])
+                        scoring.extend(u for u in g["users"] if u not in g["fillers"])
+                        if g["fillers"]:
+                            self.assertIn("Filler", coordination(e, k))
+                            e.apply("rooms", g["fillers"][0], group=k, value="0001")
+                        e.apply("submit", g["users"][-1], group=k, value="races 312 312 312")
+                        if g["fillers"]:
+                            for u in g["fillers"]:
+                                self.assertIsNone(e.table()[0][u][int(stage[-1]) - 1])
+                    self.assertCountEqual(scoring, e.active)
+                    self.assertEqual(len(fillers), (-size) % 3)
+                    self.assertEqual(len(fillers), len(set(fillers)))
+                self.assertEqual(sum(e.table()[1].values()), 3 * (12 * (size // 3) + 3))
+                while e.tie:
+                    e.prepare(e.tie["remaining"][:3])
+                    admin(e, "publish")
+                    self.assertFalse(next(iter(e.current().values()))["fillers"])
+                    finish(e, "races " + "123"[: len(next(iter(e.current().values()))["users"])])
+                draw(e)
+                self.assertFalse(next(iter(e.current().values()))["fillers"])
+                finish(e, "races 123 123 123 123 123")
+                admin(e, "complete")
+                stats = statistics([e])
+                self.assertEqual(sum(s["fillers"] for s in stats.values()), 3 * ((-size) % 3))
+                self.assertEqual(sum(s["wins"] for s in stats.values()), 9 * (size // 3) + 5)
+                for u, record in stats.items():
+                    self.assertEqual(record["known"], 14 if u in e.table(True)[1] else 9)
+                self.assertIn(
+                    f"{9 * ((size + 2) // 3) + 5}/{9 * ((size + 2) // 3) + 5}", " ".join(board(e))
+                )
+
+    def test_fillers_seeds_rotation_and_swaps(self):
+        e = event(7)
+        e.history = {str(i): [i, 0] for i in range(1, 8)}
+        draw(e)
+        finish(e)
+        old = e.table()[1]
+        admin(e, "close")
+        extra = e.groups["3"]
+        self.assertEqual(extra["users"][0], "4")
+        self.assertIn("1", extra["fillers"])
+        self.assertEqual(e.table()[1], old)
+        self.assertEqual(max(e.opponents().values()), 1)
+        e.apply("submit", extra["fillers"][0], group="3", value="7 5 0")
+        admin(e, "correct", group="3", value="0 3 9", reason="Fix")
+        admin(e, "approve", group="3")
+        self.assertEqual(e.table()[1], old)
+        admin(e, "draw")
+        a = e.draft["fillers"][0]
+        b = e.draft["groups"][-1][0]
+        admin(e, "swap", pair=[a, b])
+        self.assertIn(b, e.draft["fillers"])
+        admin(e, "publish")
+        self.assertIn(b, list(e.current().values())[-1]["fillers"])
+        points = dict.fromkeys("1234567", 0)
+        groups, _ = swiss(points, {}, {"1": 1, "2": 1}, {"3": 1}, {"4": 1})
+        self.assertTrue(set(groups[-1][1:]).isdisjoint("124"))
+        self.assertNotEqual(groups[-1][0], "3")
+        self.assertEqual(groups, swiss(points, {}, {"1": 1, "2": 1}, {"3": 1}, {"4": 1})[0])
+
+    def test_seeded_newcomers_and_filler_balance(self):
+        e = event(11)
+        e.history = {str(i): [i, 0] for i in range(1, 10)}
+        admin(e, "close")
+        self.assertTrue(
+            all(sum(u not in e.history for u in g["users"]) <= 1 for g in e.current().values())
+        )
+        e = event(10)
+        e.history = {str(i): [i, 0] for i in range(1, 11)}
+        admin(e, "close")
+        g = e.groups["4"]
+        self.assertLessEqual(abs(sum(map(int, g["users"])) - 16.5), 1)
+        self.assertTrue(set(g["fillers"]).intersection({"1", "2", "3"}))
+
+    def test_closing_registration_is_permanent(self):
+        for size in (4, 5, 6):
+            e = event(size)
+            draw(e)
+            self.assertFalse(e.registration_locked)
+            admin(e, "close")
+            self.assertTrue(e.registration_locked)
+            self.assertFalse(e.opened)
+            for action in ("open", "join", "add", "replace", "rename"):
+                with self.assertRaises(Invalid):
+                    admin(e, action, user="80", name="Late", old="3", group="1", value="Test")
+            self.assertEqual(len(e.active), size)
+            self.assertEqual(len(e.current()), 2)
+            finish(e)
+            self.assertTrue(e.ready())
+        e = event(3)
+        with self.assertRaises(Invalid):
+            admin(e, "rename", user="1", value="Nickname")
+        for name in ("", "  ", "First\nLast", "x" * 61):
+            with self.assertRaises(Invalid):
+                e.apply("join", "4", name=name)
+
+    def test_filler_reassignment_and_protection(self):
+        with self.assertRaises(Invalid):
+            admin(event(2), "close")
+        e = event(5)
+        e.past_fillers = {"1": 1}
+        admin(e, "close")
+        g = e.groups["2"]
+        self.assertEqual(g["fillers"], ["2"])
+        e.apply("rooms", "2", group="2", value="0007")
+        args = dict(group="2", old="2", user="1", value="Unavailable")
+        with self.assertRaises(Invalid):
+            e.apply("refill", "2", **args)
+        with self.assertRaises(Invalid):
+            admin(e, "refill", **dict(args, user=g["users"][0]))
+        admin(e, "refill", **args)
+        self.assertFalse(g["rooms"])
+        self.assertEqual(g["fillers"], ["1"])
+        with self.assertRaises(Invalid):
+            e.apply("submit", "2", group="2", value="9 3 0")
+        e.apply("submit", "1", group="2", value="9 3 0")
+        with self.assertRaises(Invalid):
+            admin(e, "refill", group="2", old="1", user="2", value="Late")
+        with self.assertRaises(Invalid):
+            admin(e, "replace", group="1", old="1", user="7", name="New", value="Late")
+
     def test_full_tournament(self):
         e = event()
         admin(e, "close")
@@ -288,11 +422,9 @@ class Rules(unittest.TestCase):
         admin(e, "draw")
         self.assertEqual(e.stage, "Q1")
         self.assertEqual(e.draft["stage"], "Q2")
-        admin(e, "open")
-        self.assertFalse(e.draft)
-        e.apply("join", "7", name="Seventh")
-        admin(e, "close")
-        self.assertFalse(e.ready())
+        with self.assertRaises(Invalid):
+            admin(e, "open")
+        self.assertEqual(e.draft["stage"], "Q2")
 
     def test_deadlines_and_rejections(self):
         e = event(3)
@@ -378,6 +510,88 @@ class ScoreEntryTests(unittest.IsolatedAsyncioTestCase):
         i = self.interaction()
         await form.on_submit(i)
         return i
+
+    def entrant(self, uid):
+        i = self.interaction(uid)
+        i.user = MagicMock(spec=discord.Member)
+        i.user.id = uid
+        i.user.guild.id = 11
+        i.user.bot = False
+        i.user.display_name = "Discord alias"
+        return i
+
+    async def test_server_trainer_name_or_private_registration(self):
+        self.cog.store.db.fetchval.return_value = "registration:0"
+        with (
+            patch("bot.commands.cm.cog.UserLink.get_by_discord_id", new_callable=AsyncMock) as link,
+            patch("bot.commands.cm.cog.Member.get_by_id", new_callable=AsyncMock) as member,
+            patch("bot.commands.cm.cog.Club.get_by_id", new_callable=AsyncMock) as club,
+        ):
+            link.return_value = SimpleNamespace(member_id=10)
+            member.return_value = SimpleNamespace(member_id=10, trainer_name="In Game", club_id=9)
+            club.return_value = MagicMock()
+            club.return_value.belongs_to_guild.return_value = True
+            i = self.entrant(4)
+            await self.cog.join.callback(self.cog, i)
+            i.response.send_modal.assert_not_called()
+            self.assertEqual(self.e.players["4"]["name"], "In Game")
+            self.assertEqual(self.e.players["4"]["member"], "10")
+            club.return_value.belongs_to_guild.return_value = False
+            j = self.entrant(5)
+            await self.cog.public("registration").children[0].callback(j)
+            form = j.response.send_modal.call_args.args[0]
+            self.assertNotIn("5", self.e.players)
+            self.assertEqual(len(form.children), 1)
+            form.children[0]._value = "  Trainer Five "
+            await form.on_submit(self.entrant(5))
+            self.assertEqual(self.e.players["5"]["name"], "Trainer Five")
+            self.assertIsNone(self.e.players["5"]["member"])
+            link.return_value = None
+            k = self.entrant(6)
+            await self.cog.join.callback(self.cog, k)
+            pending = k.response.send_modal.call_args.args[0]
+            pending.children[0]._value = "Late"
+            admin(self.e, "close")
+            await pending.on_submit(self.entrant(6))
+            self.assertNotIn("6", self.e.players)
+
+    async def test_locked_roster_controls(self):
+        e = event(4)
+        admin(e, "close")
+        i = self.interaction()
+        await self.cog.roster(i, e)
+        msg = i.response.send_message.call_args
+        self.assertIn("permanently locked", msg.args[0])
+        self.assertNotIn("view", msg.kwargs)
+        buttons = self.cog.public("locked_registration").children
+        self.assertEqual([x.label for x in buttons], ["My Status", "View Rules"])
+        self.cog.store.active.return_value = e
+        self.cog.store.db.fetchval.return_value = "registration:0"
+        j = self.interaction()
+        await buttons[1].callback(j)
+        self.assertEqual(j.followup.send.call_args.args[0], RULES)
+
+    async def test_filler_assignment_picker(self):
+        e = event(4)
+        admin(e, "close")
+        self.cog.store.active.return_value = e
+        self.cog.store.db.fetchval.return_value = "group:2"
+        for op in ("submit", "rooms", "group"):
+            i = self.interaction(1)
+            await self.cog.open(i, op)
+            msg = i.response.send_message if op == "submit" else i.followup.send
+            choices = msg.call_args.kwargs["view"].children
+            self.assertEqual([x.label for x in choices], ["Group 1 · Scoring", "Group 2 · Filler"])
+            j = self.interaction(1)
+            await choices[1].callback(j)
+            if op == "submit":
+                form = j.response.send_modal.call_args.args[0]
+                self.assertIn("Filler", form.children[1].to_component_dict()["label"])
+            else:
+                self.assertIn("Group 2", j.response.send_message.call_args.args[0])
+        i = self.interaction(1)
+        await self.button.callback(i)
+        self.assertIn("Group 2", i.response.send_modal.call_args.args[0].title)
 
     async def test_same_modal_and_duplicate_protection(self):
         slash, button = self.interaction(), self.interaction()
@@ -686,17 +900,19 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Invalid):
                 await s.active(999)
             stale = e
-            e = await s.change(
-                e,
-                "99",
-                True,
-                "replace",
-                group="1",
-                old=e.groups["1"]["users"][1],
-                user="7",
-                name="Replacement",
-                value="Trainer unavailable",
-            )
+            with self.assertRaises(Invalid):
+                await s.change(
+                    e,
+                    "99",
+                    True,
+                    "replace",
+                    group="1",
+                    old=e.groups["1"]["users"][1],
+                    user="7",
+                    name="Replacement",
+                    value="Trainer unavailable",
+                )
+            e = await s.change(e, "1", False, "rooms", group="1", value="0002")
             with self.assertRaisesRegex(Invalid, "Stale"):
                 await s.change(stale, "1", False, "submit", group="1", value="7 5 0")
 
@@ -804,7 +1020,79 @@ class Storage(unittest.IsolatedAsyncioTestCase):
                 ),
                 2,
             )
-            await s.change(new, "99", True, "cancel", value="Test")
+            # Restore the previous primary key on populated rows and upgrade in place.
+            await db.execute("""
+                ALTER TABLE cm_group_members DROP COLUMN is_filler;
+                ALTER TABLE cm_group_members ADD PRIMARY KEY(event,stage,uid);
+            """)
+            await db.execute(CM_SCHEMA)
+            self.assertEqual(
+                await db.fetchval(
+                    "SELECT count(*) FROM cm_group_members WHERE event=$1 AND NOT is_filler",
+                    event_id,
+                ),
+                6,
+            )
+            new = await s.change(new, "8", False, "join", name="Late")
+            before_lock = new
+            new = await s.change(new, "99", True, "close")
+            with self.assertRaises(Invalid):
+                await s.change(before_lock, "99", True, "add", user="9", name="Late")
+            with self.assertRaisesRegex(Invalid, "permanently locked"):
+                await s.change(before_lock, "9", False, "join", name="Late")
+            restored = await Store(db).active(11)
+            with self.assertRaises(Invalid):
+                await s.change(restored, "99", True, "open")
+            self.assertEqual(len(restored.active), 7)
+            await db.execute(CM_SCHEMA)
+            new = await Store(db).active(11)
+            self.assertEqual(
+                await db.fetchval(
+                    "SELECT count(*) FROM cm_group_members WHERE event=$1 AND is_filler", event_id
+                ),
+                2,
+            )
+            filler = new.groups["3"]["fillers"][0]
+            new = await s.change(new, filler, False, "submit", group="3", value="0 9 3")
+            self.assertEqual(
+                await db.fetchval(
+                    "SELECT sum(qualification) FROM cm_standings WHERE event=$1", event_id
+                ),
+                0,
+            )
+            for k in ("1", "2"):
+                new = await s.change(
+                    new, new.groups[k]["users"][0], False, "submit", group=k, value="7 5 0"
+                )
+            for _ in range(2):
+                new = await s.change(new, "99", True, "draw")
+                new = await s.change(new, "99", True, "publish")
+                for k, g in new.current().items():
+                    new = await s.change(
+                        new, g["users"][0], False, "submit", group=k, value="7 5 0"
+                    )
+            while new.tie:
+                heat = new.tie["remaining"][:3]
+                new = await s.change(new, "99", True, "draw", heat=heat)
+                new = await s.change(new, "99", True, "publish")
+                new = await s.change(
+                    new,
+                    heat[0],
+                    False,
+                    "submit",
+                    group=next(iter(new.current())),
+                    value="races " + "123"[: len(heat)],
+                )
+            new = await s.change(new, "99", True, "draw")
+            new = await s.change(new, "99", True, "publish")
+            key = next(iter(new.current()))
+            new = await s.change(
+                new, new.groups[key]["users"][0], False, "submit", group=key, value="15 5 0"
+            )
+            new = await s.change(new, "99", True, "complete")
+            following = await Store(db).create(event(0), True)
+            self.assertEqual(sum(following.past_fillers.values()), 6)
+            await s.change(following, "99", True, "cancel", value="Test")
         finally:
             await db.execute(f"DROP SCHEMA {schema} CASCADE")
             await db.disconnect()

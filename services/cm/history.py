@@ -29,6 +29,7 @@ def statistics(events):
                     qualification=0,
                     wins=0,
                     known=0,
+                    fillers=0,
                     best=placement[u],
                     opponents=Counter(),
                 ),
@@ -43,6 +44,9 @@ def statistics(events):
             for u in g["users"]:
                 s = stats[u]
                 s["opponents"].update(v for v in g["users"] if v != u)
+                if u in g.get("fillers", []):
+                    s["fillers"] += 1
+                    continue
                 counts = g["approved"]["counts"]
                 if counts and g["n"] != 1:
                     s["wins"] += counts[u][0]

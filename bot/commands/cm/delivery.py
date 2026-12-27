@@ -9,7 +9,16 @@ import discord
 
 from services.cm.event import END, Event
 from services.cm.scoring import Invalid
-from .render import board, clean, coordination, label, pages, registration, round_notice
+from .render import (
+    board,
+    clean,
+    coordination,
+    label,
+    pages,
+    registration,
+    round_notice,
+    trainer_mention,
+)
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +83,9 @@ class Delivery:
             e = await self.store.change(
                 e, e.organizer, True, "start_q1", automatic=True, late_registration=late
             )
+        elif e.stage == "Q1" and not e.opened and e.waiting() and len(e.active) >= 3:
+            # Closed uneven rosters persisted before automatic fillers.
+            e = await self.store.change(e, e.organizer, True, "close", automatic=True)
         elif e.stage == "Q1" and len(e.waiting()) >= 3:
             # Recover complete late trios left unassigned by an older version.
             if not e.draft:
@@ -100,6 +112,8 @@ class Delivery:
             parts = list(pages(lines))
             for i, content in enumerate(parts):
                 controls = kind if i == 0 and not closed else None
+                if controls == "registration" and e.registration_locked:
+                    controls = "locked_registration"
                 await self.put(e, refs, channel, f"{kind}:{i}", content, controls)
             for key in list(refs):
                 if key.startswith(kind + ":") and int(key.split(":")[1]) >= len(parts):
@@ -109,6 +123,21 @@ class Delivery:
         for item in work:
             notice = item["notice"]
             k = notice.get("group")
+            if (
+                notice.get("action") == "refill"
+                and k in e.current()
+                and notice.get("user") in e.groups[k].get("fillers", [])
+            ):
+                g = e.groups[k]
+                await self.put(
+                    e,
+                    refs,
+                    channel,
+                    f"refill:{item['revision']}",
+                    f"Updated Group {g['number']} · "
+                    + " ".join(trainer_mention(g, u) for u in g["users"]),
+                    users=g["users"],
+                )
             if notice.get("action") == "notify" and k in e.current() and e.groups[k]["notified"]:
                 users = [u for u in e.groups[k]["users"] if u != notice["actor"]]
                 dest = self.bot.get_channel(refs["group:" + k]["channel"]) or channel
@@ -238,7 +267,7 @@ class Delivery:
             refs,
             channel,
             "announce:" + k,
-            title + " · " + " ".join(f"<@{u}>" for u in g["users"]),
+            title + " · " + " ".join(trainer_mention(g, u) for u in g["users"]),
             users=g["users"],
         )
         if not thread and active and (not old or old.get("thread") or self.check):

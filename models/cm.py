@@ -53,6 +53,13 @@ class Store:
                 e.guild,
             )
             e.history = {str(r["uid"]): [r["placement"], -r["qualification"]] for r in history}
+            duties = await c.fetch(
+                """SELECT m.uid,count(*) AS duties FROM cm_group_members m
+                JOIN cm_tournaments t ON t.id=m.event
+                WHERE t.guild_id=$1 AND t.state='Completed' AND m.is_filler GROUP BY m.uid""",
+                e.guild,
+            )
+            e.past_fillers = {str(r["uid"]): r["duties"] for r in duties}
             inserted = await c.fetchval(
                 """INSERT INTO cm_tournaments
                 (id,guild_id,state,revision,snapshot) VALUES($1,$2,$3,0,$4)
@@ -127,7 +134,7 @@ class Store:
             "INSERT INTO cm_delivery_queue(event,revision,notice) VALUES($1,$2,$3)",
             UUID(e.id),
             e.rev,
-            dict(action=action, actor=actor, group=data.get("group")),
+            dict(action=action, actor=actor, group=data.get("group"), user=data.get("user")),
         )
 
     async def project(self, c, old, e, actor, action, data):
@@ -177,8 +184,11 @@ class Store:
                 await c.execute("DELETE FROM cm_group_members WHERE event=$1 AND num=$2", id, num)
                 if not g.get("void"):
                     await c.executemany(
-                        "INSERT INTO cm_group_members VALUES($1,$2,$3,$4,$5)",
-                        [(id, num, g["stage"], int(u), i) for i, u in enumerate(g["users"], 1)],
+                        "INSERT INTO cm_group_members(event,num,stage,uid,slot,is_filler) VALUES($1,$2,$3,$4,$5,$6)",
+                        [
+                            (id, num, g["stage"], int(u), i, u in g.get("fillers", []))
+                            for i, u in enumerate(g["users"], 1)
+                        ],
                     )
             if g["rooms"] != before.get("rooms", []):
                 await c.execute(
@@ -237,7 +247,6 @@ class Store:
         if action not in (
             "join",
             "add",
-            "replace",
             "remove",
             "leave",
             "submit",
