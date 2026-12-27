@@ -9,7 +9,7 @@ import discord
 
 from services.cm.event import END, Event
 from services.cm.scoring import Invalid
-from .render import board, clean, coordination, label, pages, registration
+from .render import board, clean, coordination, label, pages, registration, round_notice
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ class Delivery:
                 WHERE state NOT IN ('Completed','Cancelled') ON CONFLICT DO NOTHING""")
         await self.db.execute("""INSERT INTO cm_delivery_queue(event,revision,notice)
             SELECT id,revision,'{}'::jsonb FROM cm_tournaments WHERE
-            state IN ('Registration','Q1') AND (snapshot->>'opened')::boolean
+            state='Registration' AND (snapshot->>'opened')::boolean
             AND (snapshot->>'deadline')::bigint <= extract(epoch from now()) ON CONFLICT DO NOTHING""")
         rows = await self.db.fetch("""SELECT DISTINCT event FROM cm_delivery_queue
                                   WHERE retry_at<=now()""")
@@ -61,8 +61,24 @@ class Delivery:
         if not work:
             return
         e = Event(**await self.db.fetchval("SELECT snapshot FROM cm_tournaments WHERE id=$1", id))
-        if e.opened and time() >= e.deadline:
-            e = await self.store.change(e, e.organizer, True, "close", automatic=True)
+        if e.stage == "Registration" and (not e.opened or time() >= e.deadline):
+            # Older versions closed registration at the deadline without drawing.
+            # Respect a manual close when recovering those tournaments.
+            late = e.opened or bool(
+                await self.db.fetchval(
+                    """SELECT (details->>'automatic')::boolean FROM cm_audit_log
+                   WHERE event=$1 AND action='close' ORDER BY revision DESC LIMIT 1""",
+                    id,
+                )
+            )
+            e = await self.store.change(
+                e, e.organizer, True, "start_q1", automatic=True, late_registration=late
+            )
+        elif e.stage == "Q1" and len(e.waiting()) >= 3:
+            # Recover complete late trios left unassigned by an older version.
+            if not e.draft:
+                e = await self.store.change(e, e.organizer, True, "draw", automatic=True)
+            e = await self.store.change(e, e.organizer, True, "publish", automatic=True)
         if not e.draft and (
             (e.ready() and e.stage in ("Q1", "Q2", "Q3"))
             or (
@@ -104,15 +120,7 @@ class Delivery:
                     "Rooms ready · " + " ".join(f"<@{u}>" for u in users),
                     users=users,
                 )
-        if e.done() or e.stage == "Awaiting tiebreaker":
-            await self.put(
-                e,
-                refs,
-                channel,
-                f"ready:{len(e.groups)}",
-                f"<@{e.organizer}> • {clean(e.name)} • {label(e.stage)} • Review /cm manage.",
-                users=[e.organizer],
-            )
+        await self.round_update(e, refs, channel)
         if closed:
             lines = board(e, summary=True)
             await self.put(
@@ -128,6 +136,40 @@ class Delivery:
             id,
             [r["revision"] for r in work],
         )
+
+    async def round_update(self, e, refs, channel):
+        notice = round_notice(e)
+        key = f"ready:{len(e.groups)}"
+        if notice:
+            text, controls = notice
+            await self.put(e, refs, channel, key, text, controls, users=[e.organizer])
+        # Retire outdated prompts when a late group starts, a correction is
+        # pending or the tournament advances. Never recreate a deleted old prompt.
+        for old_key, ref in refs.items():
+            if not old_key.startswith("ready:") or (old_key == key and notice):
+                continue
+            if ref["content"] == "|retired":
+                continue
+            if e.stage in END:
+                reason = f"Tournament {e.stage.lower()}."
+            elif old_key == key:
+                reason = "Results under review."
+            else:
+                reason = "New groups published."
+            try:
+                await channel.get_partial_message(ref["message"]).edit(
+                    content=f"**{clean(e.name)}** · {reason} See the live standings.",
+                    view=None,
+                    allowed_mentions=mentions([]),
+                )
+            except discord.NotFound:
+                pass
+            await self.db.execute(
+                "UPDATE cm_messages SET content='|retired' WHERE event=$1 AND kind=$2",
+                UUID(e.id),
+                old_key,
+            )
+            ref["content"] = "|retired"
 
     async def put(self, e, refs, channel, key, text, controls=None, users=(), thread=None):
         ref = refs.get(key)
@@ -189,6 +231,7 @@ class Delivery:
                 except discord.Forbidden:
                     log.warning("Cannot archive CM thread %s", thread.id)
             return
+        controls = None if g["approved"] or g["pending"] else "group"
         title = f"{clean(e.name)} • {label(g['stage'])} • Group {g['number']}"
         starter = await self.put(
             e,
@@ -215,11 +258,11 @@ class Delivery:
                     thread,
                     key,
                     coordination(e, k),
-                    "group" if active else None,
-                    users=g["users"],
+                    controls,
+                    users=g["users"] if controls else (),
                     thread=thread.id,
                 )
                 return
             except discord.HTTPException:
                 log.warning("Using CM channel fallback for group %s", k)
-        await self.put(e, refs, channel, key, coordination(e, k), "group" if active else None)
+        await self.put(e, refs, channel, key, coordination(e, k), controls)

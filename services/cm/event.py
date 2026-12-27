@@ -21,7 +21,7 @@ RULES = (
     "• Ties for a qualifying spot or the championship are settled by extra races "
     "without adding points.\n"
     "• Coordinate with your group and create rooms in game. Sharing room IDs is optional. "
-    "One group member submits the results for administrator approval."
+    "One group member submits the results. Valid scores count immediately."
 )
 END = ("Completed", "Cancelled")
 ADMIN = {
@@ -30,6 +30,7 @@ ADMIN = {
     "rename",
     "seed",
     "close",
+    "start_q1",
     "open",
     "draw",
     "swap",
@@ -69,6 +70,14 @@ class Event:
     next_deadline: int = 0
     champion: str = ""
 
+    def __post_init__(self):
+        # Refresh the built-in rules on active snapshots created before automatic scoring.
+        if self.stage not in END and self.rules == RULES.replace(
+            "One group member submits the results. Valid scores count immediately.",
+            "One group member submits the results for administrator approval.",
+        ):
+            self.rules = RULES
+
     @property
     def active(self):
         return {u: p for u, p in self.players.items() if p["active"]}
@@ -83,6 +92,16 @@ class Event:
     def waiting(self):
         assigned = {u for g in self.valid("Q1").values() for u in g["users"]}
         return {u: p for u, p in self.active.items() if u not in assigned}
+
+    def publish_waiting(self):
+        """Only draw unassigned trainers. Never advance beyond Q1 here."""
+        require(self.stage in ("Registration", "Q1"), "Round 1 has ended.")
+        if len(self.waiting()) >= 3:
+            if self.draft.get("stage") != "Q1":
+                self.prepare()
+            self.publish()
+        else:
+            self.stage = "Q1"
 
     def current(self):
         return self.valid(self.stage)
@@ -221,7 +240,7 @@ class Event:
         elif self.stage == "Registration" or (self.stage == "Q1" and self.waiting()):
             stage, groups, mode = "Q1", seeded(self.waiting(), self.history), "seeded"
         else:
-            require(self.ready(), "Close registration, resolve leftovers and approve all results.")
+            require(self.ready(), "Close registration, resolve leftovers and finish all groups.")
             if self.stage in ("Q1", "Q2"):
                 stage = QUAL[QUAL.index(self.stage) + 1]
                 groups, mode = swiss(self.table()[1], self.opponents())
@@ -276,11 +295,15 @@ class Event:
         value = data.get("value", "").strip()
         if action in ("join", "add", "leave", "remove", "seed", "rename", "replace"):
             require(admin or user == actor, "Only manage your own registration.")
+            # A join can win the row lock just before the deadline worker. Draw
+            # the original field first so late entrants cannot change its groups.
+            if self.stage == "Registration" and self.opened and time() >= self.deadline:
+                self.publish_waiting()
             if action != "rename":
                 require(self.stage in ("Registration", "Q1"), "Registration period ended.")
                 self.draft = {}
             if action in ("join", "leave"):
-                require(self.opened and time() < self.deadline, "Registration closed.")
+                require(self.opened, "Registration closed.")
             if action in ("join", "add", "replace"):
                 require(user not in self.active, "Already registered.")
                 if action == "replace":
@@ -300,6 +323,8 @@ class Event:
                 self.players[user] = dict(
                     name=data["name"][:60], member=data.get("member"), active=True, seed=None
                 )
+                if self.stage == "Q1" and action != "replace":
+                    self.publish_waiting()
             elif action == "rename":
                 require(user in self.active and 0 < len(value) <= 60, "Choose a trainer and name.")
                 self.players[user]["name"] = value
@@ -310,13 +335,19 @@ class Event:
                     self.players[user]["seed"] = int(value) or None
                 else:
                     self.players[user]["active"] = False
+        elif action == "start_q1":
+            require(
+                self.stage == "Registration" and (not self.opened or time() >= self.deadline),
+                "Initial registration is still open or Round 1 already started.",
+            )
+            self.opened = self.opened or data.get("late_registration", False)
+            self.publish_waiting()
         elif action in ("open", "close"):
             require(self.stage in ("Registration", "Q1"), "Registration period ended.")
             self.opened = action == "open"
             if self.opened:
-                require(data["deadline"] > time(), "Use a future deadline.")
-                self.deadline = data["deadline"]
                 self.draft = {}
+            self.publish_waiting()
         elif action == "deadline":
             require(data["deadline"] > time(), "Use a future deadline.")
             self.next_deadline = data["deadline"]
@@ -349,7 +380,7 @@ class Event:
             self.stage, self.conflict, self.decisions, self.tie = "Q3", False, {}, {}
         else:
             self.group_action(action, actor, admin, data, value)
-        if action in ("approve", "reject", "override", "close", "reopen"):
+        if action in ("submit", "approve", "reject", "override", "close", "reopen"):
             self.reconcile()
 
     def group_action(self, action, actor, admin, data, value):
@@ -393,14 +424,12 @@ class Event:
                 id=str(uuid4()),
                 actor=actor,
                 raw=value,
-                evidence=data.get("evidence"),
                 reason=data.get("reason"),
             )
             g["pending"] = result
+            g["feedback"] = ""
             if action == "correct":
                 self.draft = {}
-            g["feedback"] = ""
-            if action != "override":
                 return
             self.approve(g)
         elif action == "approve":

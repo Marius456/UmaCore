@@ -109,6 +109,8 @@ class Store:
                 state.stage,
             )
             await self.project(c, before, state, actor, action, data)
+            if action != "publish" and len(state.groups) > len(before.groups):
+                data["auto_published_q1"] = [k for k in state.groups if k not in before.groups]
             await self.log(c, state, actor, action, data)
             return state
 
@@ -216,14 +218,14 @@ class Store:
                         for i, order in enumerate(result["orders"], 1)
                     ],
                 )
-            if action in ("approve", "reject", "override"):
+            if action in ("submit", "approve", "reject", "override"):
                 await c.execute(
                     """UPDATE cm_result_submissions SET status=$3,reviewer=$4
                     WHERE event=$1 AND num=$2 AND status='pending'""",
                     id,
                     num,
                     "rejected" if action == "reject" else "approved",
-                    int(actor),
+                    None if action == "submit" else int(actor),
                 )
         if old.tie != e.tie or old.decisions != e.decisions:
             await c.execute(
@@ -238,6 +240,7 @@ class Store:
             "replace",
             "remove",
             "leave",
+            "submit",
             "approve",
             "override",
             "publish",

@@ -14,7 +14,16 @@ from services.cm.event import Event, END, RULES
 from services.cm.scoring import Invalid, require, ranked
 from services.cm.history import statistics
 from .delivery import Delivery
-from .render import board, clean, coordination, draft_lines, progress, registration, status
+from .render import (
+    board,
+    clean,
+    coordination,
+    draft_lines,
+    progress,
+    registration,
+    round_notice,
+    status,
+)
 from .views import Form, Panel, ScoreForm, send, show, race_picker
 
 log = logging.getLogger(__name__)
@@ -57,6 +66,8 @@ PUBLIC = {
         ("View Rules", "rules"),
     ],
     "board": [("My Group", "group"), ("Standings", "standings"), ("Manage", "manage")],
+    "manage_round": [("Manage Tournament", "manage")],
+    "review_round": [("Review Matchmaking", "manage"), ("View Standings", "standings")],
     "group": [
         ("Add Room IDs", "append"),
         ("Update Room IDs", "rooms"),
@@ -114,7 +125,7 @@ class ChampionsMeeting(commands.Cog):
             if action in ("add", "join", "replace"):
                 member = kw.pop("target", i.user)
                 kw.update(await trainer(member, e.guild), user=str(member.id))
-            if action in ("open", "deadline"):
+            if action == "deadline":
                 kw["deadline"] = timestamp(kw.pop("value"))
             if action == "swap":
                 kw["pair"] = kw.pop("value").split()
@@ -122,7 +133,12 @@ class ChampionsMeeting(commands.Cog):
             if action == "draw" and "value" in kw:
                 kw["heat"] = kw.pop("value").split()
             new = await self.store.change(e, str(i.user.id), administrator(i), action, **kw)
-            if not new.draft and new.ready() and new.stage in ("Q1", "Q2", "Q3"):
+            if (
+                action != "submit"
+                and not new.draft
+                and new.ready()
+                and new.stage in ("Q1", "Q2", "Q3")
+            ):
                 # The recovery worker can win this race after the approval commits.
                 try:
                     new = await self.store.change(
@@ -155,7 +171,7 @@ class ChampionsMeeting(commands.Cog):
                 {
                     "join": "Registered.",
                     "leave": "Withdrawn.",
-                    "submit": "Submitted for review.",
+                    "submit": "Results recorded. Your group is complete.",
                     "notify": "Opponent notification queued.",
                 }.get(action, "Saved."),
             )
@@ -212,13 +228,20 @@ class ChampionsMeeting(commands.Cog):
                 i.channel_id,
                 i.message.id,
             )
-            require(key and key.startswith(source + ":"), "This control has expired.")
+            if source in ("manage_round", "review_round"):
+                notice = round_notice(e)
+                require(
+                    key == f"ready:{len(e.groups)}" and notice and notice[1] == source,
+                    "This notice has changed. Use the latest tournament message.",
+                )
+            else:
+                require(key and key.startswith(source + ":"), "This control has expired.")
             if source == "group":
                 group = key.split(":")[1]
                 require(group in e.current(), "That round has ended.")
         return e, group
 
-    async def open(self, i, op, source=None, evidence=None):
+    async def open(self, i, op, source=None):
         room_modal = source == "group" and op in ("rooms", "append")
         if not room_modal and op != "submit":
             await i.response.defer(ephemeral=True, thinking=True)
@@ -253,7 +276,7 @@ class ChampionsMeeting(commands.Cog):
                 k = group or own
                 require(k and (k == own or administrator(i)), "No matching current group.")
                 if op == "submit":
-                    return await self.score_entry(i, e, k, evidence)
+                    return await self.score_entry(i, e, k)
                 if op == "notify":
                     return await self.mutate(i, e, "notify", group=k)
                 if room_modal:
@@ -264,7 +287,7 @@ class ChampionsMeeting(commands.Cog):
                         "Space-separated IDs",
                         group=k,
                     )(i)
-                return await self.group_panel(i, e, k, evidence)
+                return await self.group_panel(i, e, k)
             require(administrator(i), "Administrator permission required.")
             await self.dashboard(i, e)
         except Invalid as exc:
@@ -272,13 +295,13 @@ class ChampionsMeeting(commands.Cog):
         except asyncio.TimeoutError:
             await send(i, "The request timed out. Check your group before retrying.")
 
-    async def score_entry(self, i, e, k, evidence):
+    async def score_entry(self, i, e, k):
         g = e.groups[k]
         require(not g["pending"], "A submission is awaiting review.")
-        require(not g["approved"], "This group's results are already approved.")
+        require(not g["approved"], "This group's results are already recorded.")
 
         async def submit(j, value):
-            await self.mutate(j, e, "submit", group=k, value=value, evidence=evidence)
+            await self.mutate(j, e, "submit", group=k, value=value)
 
         if g["n"] == 1:
             return await race_picker(i, [e.players[u]["name"] for u in g["users"]], 1, submit)
@@ -290,10 +313,10 @@ class ChampionsMeeting(commands.Cog):
             return await send(i, "Your group is ready.", Panel().button("Open scores", popup))
         await popup(i)
 
-    async def group_panel(self, i, e, k, evidence=None):
+    async def group_panel(self, i, e, k):
         g = e.groups[k]
         v = Panel()
-        if not g["approved"] and k in e.current():
+        if not g["approved"] and not g["pending"] and k in e.current():
             for title, action in (("Add Room IDs", "append"), ("Update Room IDs", "rooms")):
                 v.button(title, self.form(e, action, title, "Space-separated IDs", group=k))
             v.button(
@@ -301,31 +324,30 @@ class ChampionsMeeting(commands.Cog):
                 partial(self.mutate, e=e, action="notify", group=k),
                 disabled=not g["rooms"] or g["notified"],
             )
-            if not g["pending"]:
 
-                async def submit(j, value):
-                    await self.mutate(j, e, "submit", group=k, value=value, evidence=evidence)
+            async def submit(j, value):
+                await self.mutate(j, e, "submit", group=k, value=value)
 
-                async def races(j):
-                    await race_picker(j, [e.players[u]["name"] for u in g["users"]], g["n"], submit)
+            async def races(j):
+                await race_picker(j, [e.players[u]["name"] for u in g["users"]], g["n"], submit)
 
-                async def summary(j):
-                    await j.response.send_modal(
-                        Form(
-                            "Submit results",
-                            [
-                                (
-                                    "Slot order • points or placement counts",
-                                    "7 5 0 or counts 2 1 0 / 1 2 0 / 0 0 3",
-                                )
-                            ],
-                            submit,
-                        )
+            async def summary(j):
+                await j.response.send_modal(
+                    Form(
+                        "Submit results",
+                        [
+                            (
+                                "Slot order • points or placement counts",
+                                "7 5 0 or counts 2 1 0 / 1 2 0 / 0 0 3",
+                            )
+                        ],
+                        submit,
                     )
+                )
 
-                v.button("Race orders", races)
-                if g["n"] != 1:
-                    v.button("Submit totals or counts", summary)
+            v.button("Race orders", races)
+            if g["n"] != 1:
+                v.button("Submit totals or counts", summary)
         text = coordination(e, k)
         ref = await self.store.db.fetchrow(
             "SELECT channel,message FROM cm_messages WHERE event=$1 AND kind=$2",
@@ -377,9 +399,12 @@ class ChampionsMeeting(commands.Cog):
                 disabled=not can_draw,
             )
             if not can_draw:
-                lines.append(
-                    "Resolve unassigned trainers, close registration and approve pending groups."
-                )
+                if e.stage == "Registration":
+                    lines.append("At least three trainers are needed to form the first group.")
+                elif e.stage == "Q1" and e.opened:
+                    lines.append("Use Participants → Close registration before Round 2.")
+                else:
+                    lines.append("Resolve unassigned trainers and finish remaining groups.")
         if e.draft:
             lines.extend(draft_lines(e))
             if len(e.draft["groups"]) > 1:
@@ -398,12 +423,19 @@ class ChampionsMeeting(commands.Cog):
     async def roster(self, i, e):
         v = Panel()
         if e.stage in ("Registration", "Q1"):
-            if e.opened:
+            if e.opened and e.stage == "Registration":
+                v.button(
+                    "Close registration",
+                    self.confirm(
+                        e,
+                        "close",
+                        "Close registration now and publish all complete Round 1 groups?",
+                    ),
+                )
+            elif e.opened:
                 v.button("Close registration", partial(self.mutate, e=e, action="close"))
             else:
-                v.button(
-                    "Reopen", self.form(e, "open", "Registration deadline", "2027-01-21T19:00Z")
-                )
+                v.button("Reopen registration", partial(self.mutate, e=e, action="open"))
 
             async def add(j, member):
                 await self.mutate(j, e, "add", target=member)
@@ -437,11 +469,11 @@ class ChampionsMeeting(commands.Cog):
         async def inspect(j, k):
             g = e.groups[k]
             v = Panel()
-            text = coordination(e, k)
+            text = coordination(e, k, review=True)
             if g["pending"]:
                 result = g["pending"]
-                text += f"\nSubmitted by <@{result['actor']}> · {result['raw']}"
-                if result["evidence"]:
+                text += f"\nSubmitted by <@{result['actor']}>"
+                if result.get("evidence"):
                     text += "\n" + result["evidence"]
                 if result["reason"]:
                     text += "\n" + result["reason"]
@@ -518,13 +550,9 @@ class ChampionsMeeting(commands.Cog):
         except Invalid as exc:
             await send(interaction, str(exc))
 
-    @cm.command(name="submit", description="Submit group results with optional screenshot")
-    async def submit(
-        self, interaction: discord.Interaction, screenshot: discord.Attachment | None = None
-    ):
-        if screenshot and not (screenshot.content_type or "").startswith("image/"):
-            return await send(interaction, "Attach an image.")
-        await self.open(interaction, "submit", evidence=screenshot.url if screenshot else None)
+    @cm.command(name="submit", description="Submit your group's results")
+    async def submit(self, interaction: discord.Interaction):
+        await self.open(interaction, "submit")
 
     @cm.command(name="history", description="Browse completed Champions Meetings")
     async def history(self, interaction: discord.Interaction, tournament: str | None = None):
@@ -600,12 +628,8 @@ class ChampionsMeeting(commands.Cog):
         await self.open(interaction, "status")
 
     @cm.command(name="group", description="View your group and coordination link")
-    async def group(
-        self, interaction: discord.Interaction, screenshot: discord.Attachment | None = None
-    ):
-        if screenshot and not (screenshot.content_type or "").startswith("image/"):
-            return await send(interaction, "Attach an image.")
-        await self.open(interaction, "group", evidence=screenshot.url if screenshot else None)
+    async def group(self, interaction: discord.Interaction):
+        await self.open(interaction, "group")
 
     @cm.command(name="rooms", description="Manage your group’s rooms")
     async def rooms(self, interaction: discord.Interaction):
