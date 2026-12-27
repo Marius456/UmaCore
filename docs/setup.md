@@ -156,6 +156,13 @@ previous container if startup fails. If a deployment reports a pre-existing
 `para-bot-container-rollback`, inspect and resolve that container manually
 before retrying.
 
+After the health check passes and the rollback container is removed, the script
+runs `docker image prune --all --force` on the remote host. This removes unused
+images across all repositories, including old deployment tags. Images referenced
+by running or stopped containers are retained. The script restores the
+`para-bot:latest` tag afterward. Cleanup failures produce a warning and leave
+the healthy deployment running.
+
 ### Local Docker
 
 ```bash

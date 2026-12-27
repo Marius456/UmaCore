@@ -53,7 +53,7 @@ class DeploymentStateTests(unittest.TestCase):
         if not bash or not Path(bash).exists():
             self.skipTest("Bash is required for deployment checks")
         source = Path("scripts/deploy-remote.sh").read_text()
-        for mode in ("migration", "existing", "rollback"):
+        for mode in ("migration", "existing", "rollback", "cleanup_failure"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "repo/.git").mkdir(parents=True)
@@ -73,6 +73,8 @@ function flock() { return 0; }
 function docker() {
   echo "$*" >> "$test_root/commands"
   case "$1" in
+    image)
+      [[ "$test_mode" != cleanup_failure ]] ;;
     container)
       [[ "$3" == para-bot-container ]] ;;
     exec)
@@ -104,12 +106,22 @@ function docker() {
                 path.write_text(script, newline="\n")
                 result = subprocess.run([bash, str(path), "test"], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 1 if mode == "rollback" else 0, result.stderr)
-                expected = {"migration": "old", "existing": "persistent", "rollback": "delivered"}[mode]
+                expected = {"existing": "persistent", "rollback": "delivered"}.get(mode, "old")
                 state_file = "events.rollback.json" if mode == "rollback" else "events.json"
                 self.assertIn(expected, (root / "state/events" / state_file).read_text())
                 commands = (root / "commands").read_text()
                 self.assertIn("dst=/app/event-state", commands)
                 self.assertIn("LOG_FILE=/app/logs/bot.log", commands)
                 if mode == "rollback":
+                    self.assertNotIn("image prune", commands)
                     self.assertIn("delivered", (root / "restored.json").read_text())
                     self.assertLess(commands.rindex("cp "), commands.index("start para-bot-container"))
+                else:
+                    prune = "image prune --all --force"
+                    self.assertEqual(commands.count(prune), 1)
+                    self.assertLess(commands.index("/health"), commands.index(prune))
+                    self.assertLess(commands.index("rm para-bot-container-rollback"), commands.index(prune))
+                    self.assertLess(commands.index(prune), commands.rindex("tag para-bot:abcdef123456 para-bot:latest"))
+                    self.assertNotIn("start para-bot-container", commands)
+                    if mode == "cleanup_failure":
+                        self.assertIn("Docker image cleanup failed", result.stderr)

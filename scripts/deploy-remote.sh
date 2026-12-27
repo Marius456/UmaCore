@@ -179,5 +179,14 @@ fi
 cutover_started=false
 trap - ERR INT TERM
 
+echo "Cleaning up unused Docker images..."
+if ! docker image prune --all --force; then
+    echo "Warning: Docker image cleanup failed. The healthy deployment remains online." >&2
+fi
+# Pruning can drop the unused alias even though the container uses the commit tag.
+if ! docker tag "$commit_image" "${image_name}:latest"; then
+    echo "Warning: Could not restore ${image_name}:latest after image cleanup." >&2
+fi
+
 echo "Deployment successful: origin/$branch at $commit"
 docker ps --filter "name=^/${container_name}$" --format 'Container: {{.Names}} | Image: {{.Image}} | Status: {{.Status}}'
